@@ -69,7 +69,7 @@ Everyday options:
 | **Output format** | EPUB, MOBI (KF8), or both. MOBI requires calibre. |
 | **Pages** | Convert the whole book, or the first N pages while you check the settings. |
 | **Body font** | Any Persian family installed on this machine, plus the bundled Vazirmatn. |
-| **Keep footnotes** | Preserve detected bottom-of-page notes as note blocks; turn this off to remove them. |
+| **Keep footnotes** | Detect bottom-of-page notes and set them as real EPUB footnotes rather than prose; turn this off to drop them. |
 | **Paragraph spacing** | Preserve obvious paragraph gaps and RTL first-line indentation from the source PDF instead of flattening every paragraph to one generic rhythm. |
 | **Also write an HTML preview** | A single file you can open in a browser and read before committing to the EPUB. |
 
@@ -132,6 +132,58 @@ A Persian font is embedded in the file. E-readers do not ship a Persian face
 worth relying on, and the fonts these PDFs were typeset in are commercial
 Iranian designs that your reader certainly does not have.
 
+## Footnotes
+
+A detected note becomes `<aside epub:type="footnote" role="doc-footnote" id="fn1">`: a
+footnote the reading system announces as one, and one element per note, so a page
+carrying two of them does not merge them into a paragraph that starts with one number
+and continues with another. Each group opens under a short rule, and the note is set as
+a printed footnote — smaller than the body, with the number hanging into the margin.
+
+![Footnote typography](docs/footnotes.png)
+
+There is deliberately **no `noteref` in the body**. An anchor needs a reference digit to
+hang on, and this kind of PDF's text layer does not carry one: what looks like a
+reference is the folio. `tools/probe_footnote_ref.py` is the probe that settled it, and
+a link pointing at a guess would be worse than no link. Notes are therefore right
+typographically and readable, but not tappable.
+
+## Where it still falls short
+
+Qalam was built and measured against one real 547-page book of transcribed Persian
+speech. It is a great deal better than it was, and it is not yet good. These numbers are
+what `tools/measure_epub.py` reports on the current build of that book.
+
+**It cuts paragraphs in the wrong place.** 875 of 1805 paragraphs — 48.5% — end
+mid-sentence. Transcribed speech, set as a tall justified column, offers few real
+paragraph marks to find; the source also drops lines, so a paragraph that ran across a
+page boundary is often split exactly there. Some of that is inherent to the book. Qalam
+does not yet know which part.
+
+**Footnotes are typed, not linked.** Nothing in the body points at a note, for the
+reason above.
+
+**Notes are missed.** A footnote whose number stayed on the previous page is read as
+body text. Detection rests on the number alone — point size was tried and is worthless
+on this kind of PDF, where one paragraph's spans run from 6.0pt to 10.9pt — and a note
+whose opening Qalam cannot see is not guessed at.
+
+**Index pages come out wrong.** The two-column index at the back reads in the wrong
+order, with entries separated from their page numbers. It needs column handling that has
+not been written.
+
+**15 of 547 pages produce nothing.** 10 pages had no text layer and were read by OCR;
+of the remainder, 12 are blank plates and 3 carry text too degraded to read.
+
+**It inherits the source's noise.** Where the PDF's text layer is wrong, the EPUB is
+wrong the same way: `ح` and `خ` confused, ZWNJ inserted where no half-space belongs, and
+a book typed on an Arabic keyboard stays typed on an Arabic keyboard — Qalam warns about
+that rather than silently rewriting the author's spelling.
+
+In short: good enough to read, not yet good enough to publish. If the source layer is
+bad, OCR it first and convert that file — Qalam's own OCR fallback only runs on pages
+that have no layer at all, so it will not repair one that has a bad one.
+
 ## Fonts and licensing
 
 Qalam bundles **Vazirmatn** by Saber Rastikerdar, under the SIL Open Font
@@ -149,9 +201,12 @@ sharing an EPUB or MOBI that embeds it.
 
 ```bash
 .venv/bin/python tests/test_normalize.py
-QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_gui_smoke.py sample.pdf
 .venv/bin/python tests/test_structure.py
+.venv/bin/python tests/test_semantic_epub.py
+.venv/bin/python tests/test_spacing.py
 .venv/bin/python tests/test_fonts.py
+.venv/bin/python tests/test_extract_guard.py
+QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_gui_smoke.py sample.pdf
 ```
 
 Both are plain scripts that print a line per check and exit non-zero on failure;
@@ -178,9 +233,18 @@ opaque, erodes the mask by one pixel to stop a dark rim appearing on a light
 background, and refits the tile to Apple's 824-of-1024 icon grid. Then `sips`
 and `iconutil` build the `.icns`.
 
-`tools/` also holds the probe scripts used to work out the extraction and
-structuring behaviour against real books. They are kept because they document
-what was measured, not because they are part of the app.
+`tools/` also holds the scripts used to work out the extraction and structuring
+behaviour against real books. They are kept because they document what was measured, not
+because they are part of the app. The ones worth knowing:
+
+| | |
+|---|---|
+| `measure_epub.py` | Scores a built EPUB: how many paragraphs end mid-sentence, how many are fragments, whether the geometry of the PDF was transcribed into inline styles instead of being set as type. This is where the 48.5% above comes from. |
+| `peek_notes.py` | Unpacks an EPUB and writes a one-page XHTML of a real footnote group against the book's own stylesheet, so the typography can be looked at before it is sealed in a zip. |
+| `probe_footnote_ref.py` | Asks whether a book's text layer carries a usable footnote reference. The answer for one book was no, and that is why Qalam emits no `noteref`. |
+| `probe_tiny_numbers.py` | Locates every tiny numeric line and says whether it sits at the head, the middle, or the foot of the page — which is how the folios were told apart from references. |
+| `probe_page_spans.py` | Dumps every span of a page with its size and box. The last resort when a structure decision is in doubt: not what block Qalam made, but what the extractor actually saw. |
+| `probe_extract.py`, `probe_structure.py`, `probe_chars.py` | The original probes for extraction order, block inference, and character damage. |
 
 ## Credits
 
