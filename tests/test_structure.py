@@ -21,13 +21,16 @@ def line(text: str, size: float, y: float, page: int = 0) -> Line:
     )
 
 
-body = line(
+# A note is a note to a body above it, so the page has to carry one: eleven
+# body lines at ordinary leading, then the wider gap this design leaves before
+# the notes, then the note itself.
+body = [line(
     "این متن بدنه است و عمداً طولانی است تا اندازهٔ دوازده اندازهٔ غالب سند باشد. " * 3,
     12.0,
-    120.0,
-)
+    120.0 + 15.0 * i,
+) for i in range(11)]
 note = line("۱. این پانوشت باید قابل حذف باشد.", 8.0, 700.0)
-page = Page(number=0, width=595.0, height=842.0, lines=[body, note])
+page = Page(number=0, width=595.0, height=842.0, lines=body + [note])
 doc = Document(path=Path("fixture.pdf"), pages=[page], total_pages=1)
 
 kept = build(doc, keep_notes=True)

@@ -6,7 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from persian_ebook.extract import Document, Line, Page, Span
-from persian_ebook.render import RenderOptions, block_xhtml
+from persian_ebook.render import RenderOptions, block_xhtml, css
 from persian_ebook.structure import build
 
 
@@ -44,21 +44,25 @@ paras = [b for b in structure.blocks if b.kind == "p"]
 assert len(paras) == 2, [(b.kind, b.text, b.meta) for b in structure.blocks]
 
 first, second = paras
-assert first.meta["first_line_indent_em"] == 2.5, first.meta
-assert first.meta["space_before_em"] == 0.0, first.meta
-assert second.meta["first_line_indent_em"] == 2.5, second.meta
-assert 0.7 <= second.meta["space_before_em"] <= 0.8, second.meta
+assert first.meta.get("gap") is False, first.meta
+assert second.meta.get("gap") is False, second.meta
 print("  pass  RTL first-line indents become paragraph boundaries")
-print("  pass  larger PDF paragraph gap is preserved separately from normal leading")
+print("  pass  the PDF's paragraph gap separates paragraphs without being copied")
 
 opts = RenderOptions(language="fa")
-first_html = block_xhtml(first, opts)
-second_html = block_xhtml(second, opts)
-assert 'text-indent: 2.50em' in first_html, first_html
-assert 'margin-top: 0.00em' in first_html, first_html
-assert 'text-indent: 2.50em' in second_html, second_html
-assert 'margin-top: 0.75em' in second_html, second_html
-print("  pass  detected indentation and spacing are emitted into XHTML")
+for html in (block_xhtml(first, opts), block_xhtml(second, opts)):
+    assert "<p>" in html and "style=" not in html, html
+print("  pass  paragraphs carry no inline typographic style")
+
+# The geometry of one paragraph must not become its typography: the file's
+# stylesheet decides, and it decides the same way for every paragraph.
+space_css = css(opts, "", "space")
+assert "text-indent: 0;" in space_css, space_css
+assert "margin-top: 0.62em;" in space_css, space_css
+indent_css = css(opts, "", "indent")
+assert "text-indent: 1.6em;" in indent_css, indent_css
+assert "text-indent: 0;" in indent_css, indent_css  # the flush first paragraph
+print("  pass  'indent' and 'space' books get one typographic rule, not per-paragraph ones")
 
 print()
 print("all passed")

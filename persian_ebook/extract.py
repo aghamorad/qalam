@@ -9,6 +9,11 @@ mis-paired. The PDFs are fine - the glyphs' ToUnicode maps the ligature to
 to route around. PDFKit returns the logical order, correct digits, and correct
 paren pairing on the same page.
 
+A page that has no text layer, or whose layer cannot be used, is handed to
+ocr.py and comes back as the same kind of lines - so a scanned book and a
+born-digital one arrive at structure.py in one shape. See that module for the
+engine contract; the only thing decided here is *which* pages need it.
+
 This module still does NOT interpret. It reports what is on the page: per-span
 font size, family, style flags, bounding box. Heading and footnote inference
 happens in structure.py, working from this.
@@ -21,6 +26,8 @@ from pathlib import Path
 
 from Foundation import NSRange, NSURL
 from Quartz import PDFDocument
+
+from . import ocr
 
 # PDFKit gives a font family plus a face name. The face is the honest signal:
 # these legacy Persian fonts carry bogus OS/2 style bits (B Nazanin Bold
@@ -50,6 +57,11 @@ SPACE_GAP_FLOOR = 2.5
 # does in Latin, and a combining mark belongs to the letter before it.
 TIGHT = set("«»()[]{}.,،؛؟!:;…") | set("ًٌٍَُِّْٰٕٓٔ")
 
+# Unicode's "I could not decode this glyph", which a text layer should never
+# contain - when it does, the extractor gave up mid-word and the text around it
+# is not trustworthy either.
+REPLACEMENT = "�"
+
 
 def _is_private_use(ch: str) -> bool:
     cp = ord(ch)
@@ -68,6 +80,31 @@ def _private_use_codepoints(lines: list["Line"]) -> list[int]:
         for ch in line.text
         if _is_private_use(ch)
     })
+
+
+def _layer_defect(lines: list["Line"]) -> str:
+    """Why this page's own text layer cannot be used, or "" if it can.
+
+    Two defects, both meaning the same thing: the layer is present, so the page
+    is not detected as scanned, and it is still not readable text. Private-use
+    codepoints are glyphs the file never mapped to Unicode - a reader shows
+    boxes - and U+FFFD is the extractor admitting it could not decode a glyph at
+    all. Neither is repairable from inside the layer, which is what makes OCR
+    the answer rather than a better guard.
+    """
+    if _private_use_codepoints(lines):
+        return "private-use"
+    if any(REPLACEMENT in l.text for l in lines):
+        return "replacement"
+    return ""
+
+
+def _defect_detail(lines: list["Line"], kind: str) -> str:
+    if kind == "private-use":
+        cps = _private_use_codepoints(lines)
+        sample = ", ".join(f"U+{cp:04X}" for cp in cps[:8])
+        return f"{sample}{'…' if len(cps) > 8 else ''}"
+    return "U+FFFD"
 
 
 @dataclass
@@ -154,6 +191,8 @@ class Page:
     width: float
     height: float
     lines: list[Line]
+    defect: str = ""        # why the layer was unusable, "" if it was fine
+    ocr: bool = False       # the lines came from OCR, not from the layer
 
     @property
     def text_chars(self) -> int:
@@ -165,6 +204,12 @@ class Page:
         the text layer itself is the signal - which is the one that matters."""
         return self.text_chars < 40
 
+    @property
+    def unreadable(self) -> bool:
+        """Had no layer, or had one that could not be used. Stays true after OCR
+        has read the page - the reader is owed the truth about the source."""
+        return self.ocr or self.looks_scanned or bool(self.defect)
+
 
 @dataclass
 class Document:
@@ -172,6 +217,9 @@ class Document:
     pages: list[Page]
     total_pages: int
     meta: dict = field(default_factory=dict)
+    ocr_pages: int = 0
+    ocr_engine: str = ""
+    ocr_error: str = ""
 
     @property
     def lines(self) -> list[Line]:
@@ -179,7 +227,14 @@ class Document:
 
     @property
     def scanned_pages(self) -> int:
-        return sum(1 for p in self.pages if p.looks_scanned)
+        """Pages that arrived with no usable layer - counting the ones OCR then
+        read, because the reader is owed the truth about the source even when
+        the text is fine."""
+        return sum(1 for p in self.pages if p.unreadable)
+
+    @property
+    def ocr_missing(self) -> int:
+        return sum(1 for p in self.pages if p.unreadable and not p.ocr)
 
     def size_histogram(self) -> Counter:
         h: Counter[float] = Counter()
@@ -197,15 +252,33 @@ class Document:
             return False
         return self.scanned_pages / len(self.pages) < 0.5
 
+    def arabic_letters(self) -> tuple[int, int]:
+        """(Arabic yeh/kaf, Persian yeh/kaf) over the whole layer.
+
+        A text layer typed on an Arabic keyboard, or run through one, inverts
+        the ratio that Persian prose always has. On the book this was measured
+        against it was 871 against 83,848. Nothing downstream repairs this -
+        normalization deliberately leaves the two letter pairs alone, because
+        they are genuinely different characters - so the honest move is to say
+        so rather than to silently correct a spelling.
+        """
+        text = "".join(l.text for l in self.lines)
+        arabic = text.count("ي") + text.count("ى") + text.count("ك")
+        persian = text.count("ی") + text.count("ک")
+        return arabic, persian
+
     def summary(self) -> str:
         """Stats only. Never dumps book text, so it is safe to print anywhere."""
         if not self.pages:
             return f"{self.path.name}: no pages read"
         h = self.size_histogram()
         top = ", ".join(f"{s}->{n}" for s, n in h.most_common(5))
+        read_how = ""
+        if self.ocr_pages:
+            read_how = f", {self.ocr_pages} by {Path(self.ocr_engine).name}"
         return (
             f"{self.path.name}: {self.total_pages} pages "
-            f"({len(self.pages)} read), "
+            f"({len(self.pages)} read{read_how}), "
             f"{'born-digital' if self.is_born_digital() else 'scanned'}, "
             f"body={self.body_size()}, "
             f"{len(self.lines)} lines, sizes[{top}]"
@@ -460,25 +533,24 @@ def _extract_page(page, index: int, block_ids: dict) -> Page:
         lines = _lines_by_newline(str(attr.string()), fonts, n, page, index,
                                   width, height, block_ids)
 
-    private_use = _private_use_codepoints(lines)
-    if private_use:
-        sample = ", ".join(f"U+{cp:04X}" for cp in private_use[:8])
-        more = "…" if len(private_use) > 8 else ""
-        raise ValueError(
-            "PDF text layer contains unmapped private-use glyphs "
-            f"({sample}{more}); conversion would corrupt text"
-        )
-
-    return Page(number=index, width=width, height=height, lines=lines)
+    return Page(number=index, width=width, height=height, lines=lines,
+                defect=_layer_defect(lines))
 
 
 def extract_pdf(path: str | Path, max_pages: int | None = None,
-                sort: bool = False) -> Document:
+                sort: bool = False, use_ocr: bool = True,
+                ocr_dpi: int = ocr.DPI, progress=None) -> Document:
     """Read a PDF into positioned lines.
 
     max_pages bounds the work - useful for probing a large book without paying
     to process all of it. `sort` is accepted for call compatibility; PDFKit
     already returns reading order, so it is ignored.
+
+    A page that arrives with no usable text layer is read by OCR instead of
+    being dropped - `use_ocr=False` keeps the old behaviour for a caller that
+    wants it. `progress(done, total)` is called once per page OCR'd and once at
+    the end, because on a scanned book that pass is the slow part by an order
+    of magnitude.
     """
     del sort
     path = Path(path)
@@ -492,6 +564,9 @@ def extract_pdf(path: str | Path, max_pages: int | None = None,
     limit = total if max_pages is None else min(max_pages, total)
     block_ids: dict = {}
     pages: list[Page] = []
+    # Only the pages that need re-reading keep their PDFKit object, so a long
+    # book is not held live twice over for the sake of the ones that do.
+    pending: dict[int, object] = {}
 
     for i in range(limit):
         page = doc.pageAtIndex_(i)
@@ -500,11 +575,209 @@ def extract_pdf(path: str | Path, max_pages: int | None = None,
                 f"{path.name}: PDFKit returned no page object for page {i + 1}"
             )
         try:
-            pages.append(_extract_page(page, i, block_ids))
+            extracted = _extract_page(page, i, block_ids)
         except Exception as exc:
             raise RuntimeError(
                 f"{path.name}: failed to extract page {i + 1}: {exc}"
             ) from exc
+        pages.append(extracted)
+        if use_ocr and extracted.unreadable:
+            pending[i] = page
+
+    if not use_ocr:
+        _refuse_boxed(pages)
+        read, engine, problem = 0, "", ""
+    elif pending:
+        read, engine, problem = _ocr_pages(pending, pages, block_ids,
+                                           ocr_dpi, progress)
+    else:
+        read, engine, problem = 0, "", ""
 
     return Document(path=path, pages=pages, total_pages=total,
-                    meta=_page_meta(doc))
+                    meta=_page_meta(doc), ocr_pages=read, ocr_engine=engine,
+                    ocr_error=problem)
+
+
+# --------------------------------------------------------------------------
+# OCR for the pages that need it.
+#
+# Everything below is the bridge between ocr.py's positioned text and the Line
+# objects the rest of the program already understands. It lives here rather
+# than in ocr.py so that module stays ignorant of the document model, and it
+# runs after the whole file has been read because the point size of OCR'd text
+# has to be estimated - and that estimate is calibrated against the pages which
+# did have a layer.
+# --------------------------------------------------------------------------
+
+# A line's ink runs from the top of the ascenders to the bottom of the
+# descenders, about a fifth taller than the nominal size it was set in. When the
+# book has any born-digital pages the factor is measured from those; this is the
+# fallback for a book with none.
+_INK_TO_SIZE = 1 / 1.2
+
+
+def _refuse_boxed(pages: list[Page]) -> None:
+    """Fail, when OCR is unavailable, on a page whose layer is present but wrong.
+
+    The distinction is deliberate. A page with no layer at all is the plate or
+    the scan, and it was being dropped before any of this existed - with no OCR
+    there is still nothing better to do than drop it now. A page whose layer
+    exists and holds unmapped glyphs is different: dropping it loses real text
+    and keeping it puts boxes in the reader's book, so the conversion stops and
+    names the page instead of choosing either.
+    """
+    for page in pages:
+        if not page.defect:
+            continue
+        raise ValueError(
+            f"{page.number + 1}: text layer is not readable "
+            f"({page.defect} {_defect_detail(page.lines, page.defect)}) and "
+            "tesseract is not installed to read the page again"
+        )
+
+
+def _size_scale(pages: list[Page], readings: dict[int, object]) -> float:
+    """The factor that turns OCR ink height into an approximate point size.
+
+    Tesseract reports where the ink is, not what size the type was set in, so
+    something has to convert one into the other - and the sizes have to be
+    roughly right or the heading detector will treat a caption as a chapter
+    title. Where the book has pages with a real layer, the factor is measured
+    from the book itself: the type size those pages are actually set in, over
+    the median ink height of the pages that were OCR'd.
+
+    Clamped, because the estimate is only as good as its premise. If the OCR'd
+    pages are all photo plates then their median ink height belongs to captions,
+    not to paragraphs, and an unclamped ratio would size the book's text against
+    the wrong baseline - badly enough to invent headings.
+    """
+    heights = sorted(l.box[3] - l.box[1]
+                     for reading in readings.values() for l in reading.lines)
+    if not heights:
+        return _INK_TO_SIZE
+    ink = heights[len(heights) // 2]
+    if ink <= 0:
+        return _INK_TO_SIZE
+
+    typeset: Counter[float] = Counter()
+    for page in pages:
+        if page.ocr or page.unreadable:
+            continue
+        for line in page.lines:
+            typeset[line.size] += line.char_count
+    if not typeset:
+        return _INK_TO_SIZE
+    return min(1.2, max(0.5, typeset.most_common(1)[0][0] / ink))
+
+
+def _ocr_line(read, index: int, width: float, height: float, scale: float,
+              block_ids: dict) -> Line:
+    """One OCR line as a Line. There is no font to name, so no span is bold or
+    italic - which is honest: the weight was never read, and inventing one would
+    feed the heading detector a signal that is not there."""
+    x0, y0, x1, y1 = read.box
+    bbox = (x0, y0, x1, y1)
+    span = Span(text=read.text, size=round(max(1.0, (y1 - y0) * scale), 1),
+                font="", flags=0, bbox=bbox)
+    bkey = block_ids.setdefault((index, round(y0, 1)), len(block_ids))
+    return Line(spans=[span], page=index, block=bkey, bbox=bbox,
+                page_width=width, page_height=height)
+
+
+def _ocr_pages(pending: dict[int, object], pages: list[Page], block_ids: dict,
+               dpi: int, progress=None) -> tuple[int, str, str]:
+    """Read the pages that had no usable layer, in place. Returns (pages read,
+    engine, what went wrong if nothing could be read)."""
+    total = len(pending)
+    engine = ocr.find_tesseract()
+    if engine is None:
+        _refuse_boxed(pages)
+        return 0, "", "tesseract-missing"
+
+    by_index = {p.number: p for p in pages}
+    readings: dict[int, object] = {}
+    failed = 0
+    for done, index in enumerate(sorted(pending)):
+        if progress:
+            progress(done, total)
+        try:
+            readings[index] = ocr.read_page(pending[index], dpi=dpi)
+        except ocr.OcrError:
+            failed += 1
+    if progress:
+        progress(total, total)
+
+    scale = _size_scale(pages, readings)
+    read = 0
+    for index in sorted(readings):
+        reading = readings[index]
+        if not reading.lines:
+            continue
+        page = by_index[index]
+        page.lines = [_ocr_line(l, index, page.width, page.height, scale,
+                                block_ids) for l in reading.lines]
+        page.ocr = True
+        read += 1
+
+    return read, engine, ("ocr-failed" if failed and not read else "")
+
+
+@dataclass
+class LayerSample:
+    page: int                 # 1-based, the way a reader counts
+    agreement: float
+    layer_chars: int
+    ocr_chars: int
+    note: str = ""
+
+
+def check_layer(path: str | Path, sample: int = 5, dpi: int = ocr.DPI,
+                min_chars: int = 200) -> list[LayerSample]:
+    """Re-OCR sample pages that already have a layer and compare the readings.
+
+    docs/EXTRACTION_AND_OCR.md calls this the only honest test of an incoming
+    layer, and it is right: any heuristic for "is this layer any good" can be
+    satisfied by a layer that is quietly wrong, and the only thing that cannot
+    is the text itself. It stays a diagnostic rather than a pipeline step
+    because it doubles the cost of every page it looks at.
+    """
+    path = Path(path)
+    engine = ocr.find_tesseract()
+    if engine is None:
+        raise ValueError("tesseract is not installed")
+    doc = PDFDocument.alloc().initWithURL_(NSURL.fileURLWithPath_(str(path)))
+    if doc is None:
+        raise ValueError(f"{path.name}: could not be opened")
+    if doc.isLocked():
+        raise ValueError(f"{path.name} is password protected")
+
+    block_ids: dict = {}
+    candidates: list[tuple[int, object, Page]] = []
+    for i in range(int(doc.pageCount())):
+        page = doc.pageAtIndex_(i)
+        if page is None:
+            continue
+        got = _extract_page(page, i, block_ids)
+        if got.unreadable or got.text_chars < min_chars:
+            continue
+        candidates.append((i, page, got))
+    if not candidates:
+        return []
+
+    step = max(1, len(candidates) // max(1, sample))
+    out: list[LayerSample] = []
+    for index, page, got in candidates[::step][:sample]:
+        layer_text = " ".join(l.text for l in got.lines)
+        try:
+            read = ocr.read_page(page, dpi=dpi)
+        except ocr.OcrError as exc:
+            out.append(LayerSample(index + 1, 0.0, len(layer_text), 0, str(exc)))
+            continue
+        ocr_text = " ".join(l.text for l in read.lines)
+        out.append(LayerSample(
+            page=index + 1,
+            agreement=ocr.similarity(layer_text, ocr_text),
+            layer_chars=len(layer_text),
+            ocr_chars=len(ocr_text),
+        ))
+    return out

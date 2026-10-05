@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import epub, render
+from . import epub, ocr, render
 from .extract import Document, extract_pdf
 from .fonts import FontChoice, pick
 from .mobi import build_mobi
@@ -38,6 +38,7 @@ class ConvertResult:
     blocks: int = 0
     headings: int = 0
     scanned_pages: int = 0
+    ocr_pages: int = 0
     counts: dict = field(default_factory=dict)
     font: str = ""
     warnings: list[str] = field(default_factory=list)
@@ -50,13 +51,20 @@ class ConvertResult:
     def primary_path(self) -> Path | None:
         return self.mobi_path or self.epub_path
 
+    def layer_note(self) -> str:
+        """What the source's own text layer was worth, in the reader's terms."""
+        if not self.scanned_pages:
+            return ""
+        if self.ocr_pages:
+            return f"  ({self.ocr_pages} of {self.scanned_pages} read by OCR)"
+        return f"  ({self.scanned_pages} with no text layer)"
+
     def report(self) -> str:
         outputs = ", ".join(p.name for p in (self.epub_path, self.mobi_path) if p)
         lines = [
             f"{self.source.name} -> {outputs or 'no output'}",
             f"  pages        {self.pages_read}/{self.pages_total}"
-            + (f"  ({self.scanned_pages} with no text layer)"
-               if self.scanned_pages else ""),
+            + self.layer_note(),
             f"  blocks       {self.blocks}  {self.counts}",
             f"  headings     {self.headings}",
             f"  font         {self.font or 'none embedded'}",
@@ -133,6 +141,7 @@ def convert(source: str | Path, out_path: str | Path | None = None,
             title: str = "", author: str = "", font_name: str = "",
             max_pages: int | None = None, keep_notes: bool = True,
             want_preview: bool = False, output_format: str = "epub",
+            use_ocr: bool = True, ocr_dpi: int = ocr.DPI,
             progress=None, **render_overrides) -> ConvertResult:
     """Convert one PDF to EPUB, MOBI, or both.
 
@@ -146,8 +155,17 @@ def convert(source: str | Path, out_path: str | Path | None = None,
         if progress:
             progress(frac, msg)
 
+    def scan(done, total):
+        """Reading a page with OCR costs about a second, against milliseconds to
+        read a layer, so on a scanned book this is the whole of the wait and it
+        gets its own count."""
+        if total:
+            step(0.05 + 0.27 * (done / total),
+                 f"خواندن تصویری صفحه‌ها… {done}/{total}")
+
     step(0.02, "خواندن پی‌دی‌اف…")
-    doc = extract_pdf(source, max_pages=max_pages)
+    doc = extract_pdf(source, max_pages=max_pages, use_ocr=use_ocr,
+                      ocr_dpi=ocr_dpi, progress=scan)
     if not doc.pages:
         raise ValueError(f"{source.name}: هیچ صفحه‌ای خوانده نشد")
 
@@ -172,9 +190,30 @@ def convert(source: str | Path, out_path: str | Path | None = None,
                           **overrides)
 
     warnings: list[str] = []
-    if doc.scanned_pages:
+    if doc.ocr_engine:
+        # OCR ran, so a page that is still not in the book is one with nothing
+        # on it rather than one nobody tried to read. The two counts are the
+        # same set of pages split by outcome, and saying so is the whole point.
+        if doc.ocr_pages:
+            warnings.append(
+                f"{doc.ocr_pages} صفحه متن لایه‌ای نداشت و با OCR خوانده شد")
+        if doc.ocr_missing:
+            warnings.append(
+                f"{doc.ocr_missing} صفحه هیچ متن خواندنی نداشت و در کتاب نیامده")
+    elif doc.ocr_missing:
         warnings.append(
-            f"{doc.scanned_pages} صفحه متن لایه‌ای ندارد و در کتاب نیامده")
+            f"{doc.ocr_missing} صفحه متن لایه‌ای نداشت و در کتاب نیامده")
+    if doc.ocr_error == "tesseract-missing":
+        warnings.append("Tesseract روی این دستگاه نصب نیست؛ صفحه‌های بدون متن "
+                        "در کتاب نیامده‌اند")
+    elif doc.ocr_error == "ocr-failed":
+        warnings.append("OCR هیچ صفحه‌ای را نخواند؛ صفحه‌های بدون متن در کتاب "
+                        "نیامده‌اند")
+    arabic, persian = doc.arabic_letters()
+    if arabic > persian and arabic + persian > 500:
+        warnings.append(f"«ی» و «ک» عربی در لایه متن ({arabic} در برابر "
+                        f"{persian})؛ متن با صفحه‌کلید عربی نوشته شده و املا "
+                        "اصلاح نشده است")
     if font is None:
         warnings.append("هیچ قلم فارسی روی این دستگاه پیدا نشد")
     elif not font.redistributable:
@@ -231,6 +270,7 @@ def convert(source: str | Path, out_path: str | Path | None = None,
         blocks=len(structure.blocks),
         headings=len(structure.outline()),
         scanned_pages=doc.scanned_pages,
+        ocr_pages=doc.ocr_pages,
         counts=dict(structure.counts()),
         font=font.family if font else "",
         warnings=warnings,

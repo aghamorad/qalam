@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Semantic EPUB regression test: RTL, formatting, headings, and TOC."""
+"""Semantic EPUB regression test: RTL, formatting, headings, TOC, footnotes."""
+import re
 import sys
 import tempfile
 import zipfile
@@ -106,6 +107,42 @@ assert top_li is not None
 nested = top_li.find("./x:ol/x:li/x:a", ns)
 assert nested is not None and "".join(nested.itertext()).strip() == "بخش نخست"
 print("  pass  EPUB navigation TOC contains linked, nested h1/h2 entries")
+
+
+# A page whose foot carries two footnotes. Neither the number nor the reference
+# is invented by the renderer: each note is its own element, carries the
+# footnote type a reading system announces, and gets an id of its own so two
+# notes on one page cannot collide.
+note_body = [
+    line([span("این خط بدنه است و به اندازهٔ کافی بلند است تا متن بدنه تثبیت شود. " * 4,
+              12.0, "Vazirmatn-Regular", 120.0 + 15.0 * i)], 120.0 + 15.0 * i, 10 + i)
+    for i in range(11)
+]
+notes = [
+    line([span("۱. پانوشت نخست این صفحه و باید همین‌جا به شکل پانوشت بیاید تا خواننده ببیند.",
+               8.0, "Vazirmatn-Regular", 700.0)], 700.0, 30),
+    line([span("۲. پانوشت دوم هم باید جدا از پانوشت نخست و به شکل مستقل خودش بیاید.",
+               8.0, "Vazirmatn-Regular", 714.0)], 714.0, 31),
+]
+note_page = Page(number=0, width=595.0, height=842.0, lines=note_body + notes)
+note_doc = Document(path=Path("note-fixture.pdf"), pages=[note_page], total_pages=1)
+note_out = Path(tempfile.mkdtemp(prefix="qalam-notes-")) / "notes.epub"
+build_epub(build_structure(note_doc), note_out, RenderOptions(language="fa"))
+
+with zipfile.ZipFile(note_out) as zf:
+    noted = "\n".join(
+        zf.read(name).decode("utf-8")
+        for name in zf.namelist()
+        if name.startswith("OEBPS/text/ch") and name.endswith(".xhtml")
+    )
+
+assert noted.count('epub:type="footnote"') == 2, noted
+assert noted.count('role="doc-footnote"') == 2, noted
+assert "پانوشت نخست" in noted and "پانوشت دوم" in noted
+assert '<hr class="footnote-sep"/>' in noted
+note_ids = re.findall(r'<aside class="note"[^>]*id="([^"]+)"', noted)
+assert len(note_ids) == 2 and len(set(note_ids)) == 2, note_ids
+print("  pass  each footnote is its own typed, uniquely identified element")
 
 print()
 print("all passed")

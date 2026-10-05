@@ -95,7 +95,14 @@ def block_xhtml(block: Block, opts: RenderOptions) -> str:
         aid = f' id="{block.anchor}"' if block.anchor else ""
         return f"      <h{level}{aid}>{inner}</h{level}>"
     if kind == "note":
-        return f'      <aside class="note">{inner}</aside>'
+        # A footnote, not a styled box. `epub:type` and the doc-footnote role are
+        # what a reading system keys on to announce it as a note rather than as
+        # prose, and the id makes it addressable. There is deliberately no
+        # noteref in the body: this book's text layer carries no reference digit
+        # at the point of reference, so an anchor would point at a guess.
+        number = block.meta.get("note", block.page)
+        return (f'      <aside class="note" epub:type="footnote"'
+                f' role="doc-footnote" id="fn{number}">{inner}</aside>')
     if kind == "poem":
         lines = [_clean(s) for s in "".join(s.text for s in block.spans).split("\n")]
         body = "".join(f"\n        <span class=\"verse\">{esc(l)}</span><br/>"
@@ -103,20 +110,26 @@ def block_xhtml(block: Block, opts: RenderOptions) -> str:
         return f'      <div class="poem">{body}\n      </div>'
     if kind == "caption":
         return f'      <p class="caption">{inner}</p>'
+    # Paragraph appearance is the stylesheet's job, not each block's. Setting it
+    # inline per paragraph transcribed where the glyphs sat on the page - a
+    # different indent and a different leading-derived margin on nearly every
+    # one - which is not typesetting, and left the stylesheet unreachable.
     if kind == "p":
-        styles = []
-        indent = block.meta.get("first_line_indent_em")
-        if indent is None:
-            indent = 1.6 if opts.indent_paragraphs else 0.0
-        styles.append(f"text-indent: {float(indent):.2f}em")
-
-        space_before = block.meta.get("space_before_em")
-        if space_before is not None:
-            styles.append(f"margin-top: {float(space_before):.2f}em")
-
-        style = "; ".join(styles)
-        return f'      <p style="{style}">{inner}</p>'
+        cls = ' class="gap"' if block.meta.get("gap") else ""
+        return f"      <p{cls}>{inner}</p>"
     return f"      <p>{inner}</p>"
+
+
+# Descend a heading level only while the book is still effectively undivided:
+# this much of it sitting in one file means the level found nothing useful.
+_UNDIVIDED_SHARE = 0.6
+
+
+def _largest_share(chapters: list[Chapter]) -> float:
+    if not chapters:
+        return 1.0
+    total = sum(len(c.blocks) for c in chapters) or 1
+    return max(len(c.blocks) for c in chapters) / total
 
 
 def split_chapters(blocks: list[Block], level: int = 1) -> list[Chapter]:
@@ -127,6 +140,12 @@ def split_chapters(blocks: list[Block], level: int = 1) -> list[Chapter]:
     one-entry table of contents, so the cut descends a level at a time until it
     actually divides the text. A book with no headings at all stays in one piece:
     that still reads, it just costs the reader the contents list.
+
+    The test is how much text the biggest chapter still holds, not how many
+    chapters there are. Counting was the bug: a book with one h1 splits into a
+    trivial front-matter chapter plus the whole book, which is already two
+    chapters, so the descent stopped on the first level and the whole book went
+    into one file.
     """
     levels = sorted({int(b.kind[1]) for b in blocks
                      if b.kind.startswith("h") and b.kind[1:].isdigit()})
@@ -136,7 +155,7 @@ def split_chapters(blocks: list[Block], level: int = 1) -> list[Chapter]:
     candidates = [l for l in levels if l >= level] or [levels[-1]]
     chapters = _cut(blocks, candidates[0])
     for cut in candidates[1:]:
-        if len(chapters) >= 2:
+        if _largest_share(chapters) < _UNDIVIDED_SHARE:
             break
         chapters = _cut(blocks, cut)
     return chapters
@@ -215,11 +234,25 @@ def toc_html(nodes, href_for, indent: int = 0) -> str:
     return "\n".join(out)
 
 
-def css(opts: RenderOptions, embed_faces: str = "") -> str:
+def css(opts: RenderOptions, embed_faces: str = "",
+        paragraph_style: str = "indent") -> str:
     family = f'"{opts.font_family}", ' if opts.font_family else ""
     align = "justify" if opts.justify else "start"
-    indent = ("    text-indent: 1.6em;\n" if opts.indent_paragraphs else "")
-    first = ("    text-indent: 0;\n" if opts.indent_paragraphs else "")
+
+    # Two conventions, one per book; `paragraph_style` says which one this book
+    # uses and the stylesheet commits to it for the whole text.
+    if not opts.indent_paragraphs:
+        para = "    text-indent: 0;\n    margin: 0;\n"
+        between = "  margin-top: 0;\n"
+        first = ""
+    elif paragraph_style == "space":
+        para = "    text-indent: 0;\n    margin: 0;\n"
+        between = "  margin-top: 0.62em;\n"
+        first = ""
+    else:
+        para = "    margin: 0;\n    text-indent: 1.6em;\n"
+        between = "  margin-top: 0;\n"
+        first = "    text-indent: 0;\n"
     return f"""@charset "utf-8";
 
 {embed_faces}html, body {{
@@ -237,12 +270,14 @@ body {{
 }}
 
 p {{
-  margin: 0;
-{indent}    text-align: {align};
+{para}    text-align: {align};
 }}
 
 p + p, aside + p, div + p {{
-  margin-top: 0;
+{between}}}
+
+p.gap {{
+  margin-top: 1.35em;
 }}
 
 p:first-of-type, h1 + p, h2 + p, h3 + p {{
@@ -261,14 +296,35 @@ h2 {{ font-size: 1.4em; }}
 h3 {{ font-size: 1.18em; }}
 h4 {{ font-size: 1.06em; }}
 
-.note {{
-  font-size: 0.88em;
-  line-height: 1.6;
-  margin: 0.9em 1.4em 0.9em 0;
-  padding-inline-start: 0.7em;
-  border-inline-start: 0.15em solid currentColor;
-  opacity: 0.85;
+/* The short rule that opens a footnote block, as a printed page carries it.
+   Inline-end auto holds it against the inline-start edge, which is the right
+   on this page direction. */
+hr.footnote-sep {{
+  border: 0;
+  border-top: 0.07em solid currentColor;
+  width: 28%;
+  margin-block: 1.5em 0.7em;
+  margin-inline-end: auto;
+  opacity: 0.55;
 }}
+
+/* Footnote type: smaller, tighter, and set full measure - the rule above does
+   the separating, so a second vertical border would be two marks for one job. */
+.note {{
+  font-size: 0.85em;
+  line-height: 1.5;
+  margin: 0.5em 0;
+  /* Hanging indent, as a printed footnote sets its number: the first line sits
+     flush and the number hangs into the margin, the rest clears under it. */
+  padding-inline-start: 1.5em;
+  text-indent: -1.5em;
+  opacity: 0.9;
+}}
+
+.note + .note {{
+  margin-top: 0.6em;
+}}
+
 
 .poem {{
   text-align: center;
@@ -323,7 +379,21 @@ def chapter_xhtml(chapter: Chapter, opts: RenderOptions, embed_faces: str = "",
                   standalone: bool = True) -> str:
     """One EPUB content document. `standalone=False` returns the fragment, for
     the browser preview where everything shares one stylesheet."""
-    body = "\n".join(x for x in (block_xhtml(b, opts) for b in chapter.blocks) if x)
+    # A printed footnote is introduced by a short rule. The rule belongs to the
+    # group, not to each note, so it goes in before the first note after body
+    # text - which is also what separates a note group from the prose that
+    # resumes below it on pages that carry more than one.
+    parts: list[str] = []
+    previous = ""
+    for block in chapter.blocks:
+        xhtml = block_xhtml(block, opts)
+        if not xhtml:
+            continue
+        if block.kind == "note" and previous != "note":
+            parts.append('      <hr class="footnote-sep"/>')
+        parts.append(xhtml)
+        previous = block.kind
+    body = "\n".join(parts)
     head = ""
     if standalone:
         head = f"""  <head>
@@ -374,7 +444,7 @@ def preview_html(structure: Structure, opts: RenderOptions,
 <meta charset="utf-8"/>
 <title>{esc(opts.title or "preview")}</title>
 <style>
-{css(opts, faces)}
+{css(opts, faces, structure.paragraph_style)}
 body {{ max-width: 34em; margin: 0 auto; padding: 2.5em 1em 6em; }}
 </style>
 </head>

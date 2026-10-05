@@ -191,7 +191,7 @@ def build(structure: Structure, out_path: str | Path, opts: RenderOptions,
         return f"../fonts/{p.name}"
 
     faces_css = render.font_faces_css(face_files, opts.font_family, epub_href)
-    style = render.css(opts, faces_css)
+    style = render.css(opts, faces_css, structure.paragraph_style)
 
     book_id = str(uuid.uuid4())
     modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
