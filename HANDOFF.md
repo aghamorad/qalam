@@ -39,6 +39,12 @@ Upgrade Qalam from v0.2.0 (Tesseract-only fallback, EPUB/MOBI only, scattered `Q
 - Fixed `.titlepage` CSS centering specificity (`.titlepage p, .titlepage .book-title, .titlepage .book-author`), preserved Persian dialogue dashes (`ـ ` → `– `) before tatweel stripping, added safe punctuation-spacing cleanup (ellipses preserved), and added unique chapter-header rescue for single-occurrence `Role.HEADER` openers.
 - Verified: `check_harness.py` PASS (`v0.3.1`), `pytest -v` (`6 passed`), all 6 legacy suites PASS, visual screenshots inspected for centered title page, indented *Malakut* prose, and EN Light / FA Dark UI.
 
+## Verified Release & CI (`be22d1f`)
+- **GitHub Actions:** `Test Qalam` (`50767752369`) **PASS** (`check_harness.py`, `pytest`, 6 legacy suites, `calibre` KF8 MOBI, `EPUBCheck 5.4.0`, PyInstaller build, smoke-launch); `Build Qalam.app and attach to release` (`50767752582`) **PASS**.
+- **Published release:** `https://github.com/aghamorad/qalam/releases/tag/v0.3.2` — `Qalam-v0.3.2-macos-arm64.zip` + `SHA256SUMS.txt`.
+- **Installed & verified on this Mac:** `/Applications/Qalam.app` (`Qalam — Persian OCR & Converter` `0.3.2`), SHA-256 verified (`OK`), offscreen smoke-launch **PASS**.
+- **Extra fixes in `be22d1f`:** switched CI from retired `macos-14` to `macos-15` + Python `3.12` + Ketab OCR model caching, added `SHA256SUMS.txt` publishing to `release-app.yml`, added `_rescue_footnotes()` (handles unruled bottom-of-page notes including BiDi `.1 ` and bare `2 `), added `python-docx` round-trip + EPUB XML + standalone image OCR (`v10`) tests, synced `README.md`, and preserved `4ab902b` (Benign Monster signature).
+
 ## Open / Optional Next Steps
 - Package & release `v0.3.0` universal/arm64 `.app` zip + `SHA256SUMS.txt` on GitHub so packaged Macs can self-update directly.
 - Optional future plugin mode for `Bina 0.4 Microscopy` (handwritten scans, user-downloaded under CC-BY-NC-4.0).
