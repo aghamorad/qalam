@@ -257,7 +257,7 @@ QLabel#tagline {{ font-size: 20px; font-weight: 700; letter-spacing: -0.2px; }}
 QLabel#subtitle, QLabel#muted, QLabel#hint {{ color: {muted}; }}
 QLabel#hint {{ font-size: 12px; }}
 QLabel#status {{ color: {muted}; font-size: 13px; }}
-QLabel#credit {{ color: {muted}; font-size: 11px; }}
+QLabel#credit {{ color: {muted}; font-size: 9.5px; }}
 QLabel#version {{ color: {muted}; font-size: 12px; padding: 2px 4px; }}
 QLabel#version[out="true"] {{ color: {warn}; font-weight: 600; }}
 QFrame#card {{
@@ -864,10 +864,47 @@ class MainWindow(QMainWindow):
         self.status.setWordWrap(True)
         self.credit = QLabel()
         self.credit.setObjectName("credit")
+        self.credit_mark = QLabel()
+        self.credit_mark.setFixedSize(10, 9)
+        self.credit_mark.setToolTip("Benign Monster")
+        sig_row = QHBoxLayout()
+        sig_row.setContentsMargins(0, 0, 0, 0)
+        sig_row.setSpacing(4)
+        sig_row.addWidget(self.credit_mark)
+        sig_row.addWidget(self.credit)
+        sig_wrap = QWidget()
+        sig_wrap.setLayout(sig_row)
+        sig_wrap.setGraphicsEffect(None)
         bottom.addWidget(self.status, 1)
-        bottom.addWidget(self.credit)
+        bottom.addWidget(sig_wrap)
+        self._apply_credit_opacity(0.32)
         col.addLayout(bottom)
         return box
+
+    def _apply_credit_opacity(self, alpha: float) -> None:
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        for w in (self.credit_mark, self.credit):
+            eff = QGraphicsOpacityEffect(w)
+            eff.setOpacity(alpha)
+            w.setGraphicsEffect(eff)
+
+    def _paint_credit_mark(self, hex_color: str) -> None:
+        mark_path = DATA_DIR / "benign-monster-octopus.png"
+        if not mark_path.is_file():
+            return
+        src = QPixmap(str(mark_path))
+        if src.isNull():
+            return
+        target = src.scaled(20, 18, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        tinted = QPixmap(target.size())
+        tinted.fill(Qt.transparent)
+        painter = QPainter(tinted)
+        painter.drawPixmap(0, 0, target)
+        painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        painter.fillRect(tinted.rect(), QColor(hex_color))
+        painter.end()
+        tinted.setDevicePixelRatio(2.0)
+        self.credit_mark.setPixmap(tinted)
 
     # --- settings / theme / i18n -----------------------------------------
 
@@ -940,7 +977,9 @@ class MainWindow(QMainWindow):
         return QApplication.instance().palette().color(QPalette.Window).lightness() < 128
 
     def apply_theme(self):
-        self.setStyleSheet(QSS.format(**THEMES["dark" if self._dark() else "light"]))
+        palette = THEMES["dark" if self._dark() else "light"]
+        self.setStyleSheet(QSS.format(**palette))
+        self._paint_credit_mark(palette["muted"])
 
     # --- self-updater (fail-closed in-app) -------------------------------
 
