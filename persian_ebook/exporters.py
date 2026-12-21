@@ -291,10 +291,28 @@ def _style_xml(sid: str, name: str, ppr: str = "", rpr: str = "", based: str = "
     )
 
 
-def _styles_xml(font_family: str, opts: RenderOptions) -> str:
+def _effective_para_style(structure: Structure, opts: RenderOptions) -> str:
+    if not opts.indent_paragraphs:
+        return "none"
+    if opts.paragraph_style in ("indent", "space"):
+        return opts.paragraph_style
+    return structure.paragraph_style if structure.paragraph_style in ("indent", "space") else "space"
+
+
+def _styles_xml(font_family: str, opts: RenderOptions, para_mode: str = "space") -> str:
     font = _x(font_family or "Vazirmatn")
     align = "both" if opts.justify else "start"
-    indent = '<w:ind w:firstLine="360"/>' if opts.indent_paragraphs else ""
+    if para_mode == "indent":
+        # Classic book typesetting: right-side first-line indent, zero paragraph gap.
+        default_spacing = '<w:spacing w:after="0" w:line="380" w:lineRule="auto"/>'
+        normal_ppr = '<w:ind w:firstLine="360"/>'
+    elif para_mode == "none":
+        default_spacing = '<w:spacing w:after="0" w:line="380" w:lineRule="auto"/>'
+        normal_ppr = '<w:ind w:firstLine="0"/>'
+    else:
+        # Modern spaced typesetting: flush right, clean vertical gap between paragraphs.
+        default_spacing = '<w:spacing w:after="140" w:line="380" w:lineRule="auto"/>'
+        normal_ppr = '<w:ind w:firstLine="0"/>'
     heading_sizes = {1: 38, 2: 32, 3: 27, 4: 24, 5: 22, 6: 21}
     headings = "".join(
         _style_xml(
@@ -314,9 +332,9 @@ def _styles_xml(font_family: str, opts: RenderOptions) -> str:
         f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:cs="{font}" w:eastAsia="{font}"/>'
         '<w:sz w:val="22"/><w:szCs w:val="24"/><w:lang w:val="en-US" w:bidi="fa-IR"/>'
         "</w:rPr></w:rPrDefault><w:pPrDefault><w:pPr>"
-        f'<w:bidi/><w:spacing w:after="140" w:line="380" w:lineRule="auto"/><w:jc w:val="{align}"/>'
+        f'<w:bidi/>{default_spacing}<w:jc w:val="{align}"/>'
         "</w:pPr></w:pPrDefault></w:docDefaults>"
-        + _style_xml("Normal", "Normal", ppr=indent, based="", default=True)
+        + _style_xml("Normal", "Normal", ppr=normal_ppr, based="", default=True)
         + _style_xml(
             "Title", "Title",
             '<w:bidi/><w:spacing w:before="240" w:after="160"/><w:jc w:val="center"/>',
@@ -383,6 +401,8 @@ def structure_to_docx_bytes(structure: Structure, opts: RenderOptions) -> bytes:
         media_ext[rel] = ext
         return rel, size
 
+    para_mode = _effective_para_style(structure, opts)
+    prev_kind = ""
     for b in structure.blocks:
         kind = b.kind
         if kind == "rule":
@@ -436,8 +456,14 @@ def structure_to_docx_bytes(structure: Structure, opts: RenderOptions) -> bytes:
         else:
             inner = _block_runs(b)
             if inner:
-                extra = '<w:spacing w:before="200"/>' if b.meta.get("gap") else ""
-                body.append(_para_xml(inner, "Normal", extra_ppr=extra))
+                ppr_bits: list[str] = []
+                if b.meta.get("gap"):
+                    ppr_bits.append('<w:spacing w:before="200"/>')
+                # Opening paragraph after a heading/poem/figure sits flush right in indent mode.
+                if para_mode == "indent" and prev_kind in ("", "h1", "h2", "h3", "h4", "h5", "h6", "rule", "poem", "table", "figure"):
+                    ppr_bits.append('<w:ind w:firstLine="0"/>')
+                body.append(_para_xml(inner, "Normal", extra_ppr="".join(ppr_bits)))
+        prev_kind = kind
 
     section = (
         '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
@@ -505,7 +531,7 @@ def structure_to_docx_bytes(structure: Structure, opts: RenderOptions) -> bytes:
             + "</Relationships>"
         ),
         "word/document.xml": document,
-        "word/styles.xml": _styles_xml(opts.font_family, opts),
+        "word/styles.xml": _styles_xml(opts.font_family, opts, para_mode=para_mode),
     }
 
     buf = io.BytesIO()

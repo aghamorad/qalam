@@ -36,6 +36,7 @@ _SEPARATOR = re.compile(r"\s*[،,]\s*")
 
 VALID_FORMATS = ("epub", "docx", "md", "html", "pdf", "mobi")
 VALID_ENGINES = ("auto", "ketab", "none", "tesseract")
+VALID_PARA_STYLES = ("auto", "indent", "space")
 SUPPORTED_INPUT_SUFFIXES = frozenset({".pdf", *ketab_engine.IMAGE_EXTENSIONS})
 
 
@@ -208,6 +209,7 @@ def convert(source: str | Path, out_path: str | Path | None = None,
             want_preview: bool = False,
             output_format: str | list[str] | tuple[str, ...] | set[str] = "epub",
             use_ocr: bool = True, ocr_engine: str = "auto",
+            paragraph_style: str = "auto",
             ocr_dpi: int = ocr.DPI, progress=None,
             **render_overrides) -> ConvertResult:
     """Convert one PDF or image into one or more properly formatted RTL outputs."""
@@ -225,6 +227,10 @@ def convert(source: str | Path, out_path: str | Path | None = None,
         engine_choice = "none"
     if engine_choice not in VALID_ENGINES:
         raise ValueError(f"Unknown OCR engine: {engine_choice}")
+
+    para_choice = (paragraph_style or "auto").strip().lower()
+    if para_choice not in VALID_PARA_STYLES:
+        raise ValueError(f"Unknown paragraph style: {para_choice}")
 
     formats = parse_formats(output_format)
     if want_preview and "html" not in formats:
@@ -344,7 +350,7 @@ def convert(source: str | Path, out_path: str | Path | None = None,
         overrides = {k: v for k, v in render_overrides.items() if k not in ("title", "author")}
         opts = render_options(
             title=final_title, author=final_author, font=font,
-            keep_notes=keep_notes, **overrides,
+            keep_notes=keep_notes, paragraph_style=para_choice, **overrides,
         )
 
         out_dir = source.parent / "converted"

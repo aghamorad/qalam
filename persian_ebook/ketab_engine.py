@@ -19,6 +19,7 @@ local benchmarking:
 
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 from collections import Counter
@@ -48,6 +49,91 @@ MODEL_FILES: tuple[tuple[str, str], ...] = (
 # Headings whose height differs by more than this ratio are separate tiers
 # (e.g., H1 chapter title above H2 section heading), not wrapped lines.
 _HEADING_HEIGHT_SPLIT = 1.18
+
+# Unique top-margin chapter markers mistakenly flagged as running headers by
+# layout detection (e.g. "-فصل اول" on page 5 of Malakut).
+_CHAPTER_HEADER_RE = re.compile(
+    r"^[\s\-–—ـ_]*(فصل|بخش|گفتار|دفتر|مقدمه|پیشگفتار|پیش‌گفتار|دیباچه|خاتمه|"
+    r"پیوست|ضمیمه|کتابنامه|منابع|نمایه|فهرست|chapter|part)\b.{0,45}$",
+    re.IGNORECASE,
+)
+
+# Leading tatweel/dash used in Persian novels as a dialogue dash.
+_DIALOGUE_DASH_RE = re.compile(r"^\s*[ـ\-–—_]\s*(?=[آ-ی])")
+
+# Safe punctuation spacing fixes (never touches ellipses ". . ." or decimals).
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"(?<!\.)\s+([،؛؟!:])")
+_SPACE_BEFORE_STOP_RE = re.compile(r"(?<![.\s])\s+\.(?!\s*\.)")
+_GLUED_AFTER_PUNCT_RE = re.compile(r"([،؛؟])(?=[آ-ی])")
+
+
+def clean_ocr_punctuation(text: str) -> str:
+    """Apply safe Persian punctuation spacing without altering words or ellipses."""
+    if not text:
+        return ""
+    text = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
+    text = _SPACE_BEFORE_STOP_RE.sub(".", text)
+    text = _GLUED_AFTER_PUNCT_RE.sub(r"\1 ", text)
+    return text
+
+
+def _rescue_chapter_headers(pages) -> int:
+    """Promote unique top-margin chapter titles misclassified as Role.HEADER."""
+    from ketab_ocr.book.roles import Role
+
+    key_counts: Counter[str] = Counter()
+    for page in pages:
+        seen_on_page: set[str] = set()
+        for ln in page.lines:
+            if ln.role == Role.HEADER:
+                key = re.sub(r"[\s\-–—ـ_۰-۹0-9]", "", ln.text or "")
+                if key:
+                    seen_on_page.add(key)
+        for key in seen_on_page:
+            key_counts[key] += 1
+
+    rescued = 0
+    for page in pages:
+        for ln in page.lines:
+            if ln.role != Role.HEADER:
+                continue
+            raw = (ln.text or "").strip()
+            key = re.sub(r"[\s\-–—ـ_۰-۹0-9]", "", raw)
+            if key and key_counts.get(key, 0) == 1 and _CHAPTER_HEADER_RE.match(raw):
+                ln.text = re.sub(r"^[\s\-–—ـ_]+|[\s\-–—ـ_]+$", "", raw)
+                ln.role = Role.HEADING
+                ln.start = True
+                rescued += 1
+    return rescued
+
+
+def _detect_paragraph_style(pages) -> str:
+    """Detect whether the scanned book marks paragraphs by RTL first-line indent."""
+    from ketab_ocr.book.roles import Role
+
+    indented = 0
+    checked = 0
+    for page in pages:
+        page_w = float(getattr(page, "width", 0) or 0)
+        if page_w <= 0:
+            continue
+        cont_rights = sorted(
+            float(ln.box[2])
+            for ln in page.lines
+            if ln.role == Role.BODY and not ln.start and (ln.box[2] - ln.box[0]) > page_w * 0.45
+        )
+        if len(cont_rights) < 3:
+            continue
+        margin_r = cont_rights[int(len(cont_rights) * 0.8)]
+        for ln in page.lines:
+            if ln.role == Role.BODY and ln.start:
+                checked += 1
+                # Right edge shifted left by >= 2.5% of page width = RTL first-line indent.
+                if (margin_r - float(ln.box[2])) >= page_w * 0.025:
+                    indented += 1
+    if checked >= 3 and (indented / checked) >= 0.45:
+        return "indent"
+    return "space"
 
 
 def model_dir() -> Path:
@@ -130,8 +216,19 @@ def ensure_models(progress: Callable[[float, str], None] | None = None) -> Path:
     return root
 
 
-def _norm_text(text: str, opts: NormalizeOptions) -> str:
-    return normalize(text, opts) if text else ""
+def _norm_text(text: str, opts: NormalizeOptions, is_dialogue_start: bool = False) -> str:
+    if not text:
+        return ""
+    has_dash = False
+    raw = text
+    if is_dialogue_start and _DIALOGUE_DASH_RE.match(raw):
+        has_dash = True
+        raw = _DIALOGUE_DASH_RE.sub("", raw, count=1)
+    cleaned = normalize(raw, opts)
+    cleaned = clean_ocr_punctuation(cleaned)
+    if has_dash and cleaned:
+        return f"– {cleaned}"
+    return cleaned
 
 
 def _line_height(box: Sequence[float]) -> float:
@@ -226,6 +323,8 @@ def _pages_to_structure(pages, asset_dir: Path, keep_notes: bool = True) -> Stru
     from ketab_ocr.book.roles import OUT_OF_FLOW, Role
 
     fix_book(pages)
+    _rescue_chapter_headers(pages)
+    detected_para_style = _detect_paragraph_style(pages)
     opts = NormalizeOptions(
         strip_bidi=True,
         decompose_presentation_forms=True,
@@ -399,7 +498,7 @@ def _pages_to_structure(pages, asset_dir: Path, keep_notes: bool = True) -> Stru
                     blocks.append(Block(kind="caption", spans=[_make_span(text, line.box)], page=page_no))
                 continue
 
-            text = _norm_text(line.text, opts)
+            text = _norm_text(line.text, opts, is_dialogue_start=bool(line.start))
             if not text:
                 continue
             if line.start:
@@ -425,7 +524,7 @@ def _pages_to_structure(pages, asset_dir: Path, keep_notes: bool = True) -> Stru
         blocks=blocks,
         body_size=round(body_h, 1),
         stats=dict(sizes),
-        paragraph_style="space",
+        paragraph_style=detected_para_style,
     )
 
 

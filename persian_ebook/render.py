@@ -39,6 +39,7 @@ class RenderOptions:
     line_height: float = 1.85
     justify: bool = True
     indent_paragraphs: bool = True
+    paragraph_style: str = "auto"   # "auto" | "indent" | "space"
     keep_notes: bool = True
     chapter_break_at: int = 1      # heading level that starts a new file
 
@@ -285,13 +286,13 @@ def css(opts: RenderOptions, embed_faces: str = "",
     family = f'"{opts.font_family}", ' if opts.font_family else ""
     align = "justify" if opts.justify else "start"
 
-    # Two conventions, one per book; `paragraph_style` says which one this book
-    # uses and the stylesheet commits to it for the whole text.
+    # Resolve paragraph convention: explicit user override beats auto-detection.
+    mode = opts.paragraph_style if opts.paragraph_style in ("indent", "space") else paragraph_style
     if not opts.indent_paragraphs:
         para = "    text-indent: 0;\n    margin: 0;\n"
         between = "  margin-top: 0;\n"
         first = ""
-    elif paragraph_style == "space":
+    elif mode == "space":
         para = "    text-indent: 0;\n    margin: 0;\n"
         between = "  margin-top: 0.62em;\n"
         first = ""
@@ -459,6 +460,12 @@ em {{ font-style: italic; }}
   page-break-after: always;
 }}
 
+.titlepage p,
+.titlepage .book-title,
+.titlepage .book-author {{
+  text-align: center;
+  text-indent: 0;
+}}
 .titlepage .book-title {{ font-size: 2em; line-height: 1.5; }}
 .titlepage .book-author {{ font-size: 1.15em; margin-top: 2.2em; opacity: 0.85; }}
 """

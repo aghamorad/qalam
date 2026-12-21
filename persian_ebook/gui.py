@@ -77,6 +77,10 @@ STRINGS = {
         "eng_auto": "Auto (Recommended — OCR scans only)",
         "eng_ketab": "Force OCR (Ketab OCR v10 + Layout)",
         "eng_none": "Text layer only (never run OCR)",
+        "para_l": "Paragraphs",
+        "para_auto": "Auto (match book)",
+        "para_indent": "First-line indent",
+        "para_space": "Space between paragraphs",
         "title_l": "Title",
         "title_ph": "Optional — leave blank to read from file",
         "author_l": "Author",
@@ -161,6 +165,10 @@ STRINGS = {
         "eng_auto": "خودکار (پیشنهادی — OCR فقط برای اسکن‌ها)",
         "eng_ketab": "همیشه OCR (موتور Ketab OCR v10 + تشخیص چیدمان)",
         "eng_none": "فقط لایهٔ متن (بدون OCR)",
+        "para_l": "پاراگراف‌ها",
+        "para_auto": "خودکار (هماهنگ با کتاب)",
+        "para_indent": "تورفتگی سطر اول",
+        "para_space": "فاصله بین پاراگراف‌ها",
         "title_l": "عنوان",
         "title_ph": "اختیاری — خالی بگذارید تا از فایل خوانده شود",
         "author_l": "نویسنده",
@@ -424,6 +432,7 @@ class Converter(QThread):
                     keep_notes=self.settings["keep_notes"],
                     output_format=self.settings["formats"],
                     ocr_engine=self.settings["ocr_engine"],
+                    paragraph_style=self.settings["paragraph_style"],
                     progress=lambda f, m, p=path: self.progress.emit(f, f"{p.name} — {m}"),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -724,7 +733,9 @@ class MainWindow(QMainWindow):
         fmt_wrap.addLayout(fmt_grid, 1)
         col.addLayout(fmt_wrap)
 
-        # OCR engine selector
+        # OCR engine selector + Paragraph style selector side-by-side
+        eng_para_row = QHBoxLayout()
+        eng_para_row.setSpacing(12)
         self.engine_combo = QComboBox()
         self.engine_combo.addItem("", "auto")
         self.engine_combo.addItem("", "ketab")
@@ -735,7 +746,23 @@ class MainWindow(QMainWindow):
             lambda: self.settings.setValue("ocr_engine", self.engine_combo.currentData())
         )
         self.engine_lbl = QLabel()
-        col.addLayout(self._field(self.engine_lbl, self.engine_combo))
+        self.engine_lbl.setMinimumWidth(92)
+        self.engine_lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        self.para_combo = QComboBox()
+        self.para_combo.addItem("", "auto")
+        self.para_combo.addItem("", "indent")
+        self.para_combo.addItem("", "space")
+        saved_para = self.settings.value("paragraph_style", "auto")
+        self.para_combo.setCurrentIndex(max(0, self.para_combo.findData(saved_para)))
+        self.para_combo.currentIndexChanged.connect(
+            lambda: self.settings.setValue("paragraph_style", self.para_combo.currentData())
+        )
+        self.para_lbl = QLabel()
+        eng_para_row.addWidget(self.engine_lbl)
+        eng_para_row.addWidget(self.engine_combo, 2)
+        eng_para_row.addWidget(self.para_lbl)
+        eng_para_row.addWidget(self.para_combo, 1)
+        col.addLayout(eng_para_row)
 
         # Title + Author side-by-side
         meta_row = QHBoxLayout()
@@ -878,6 +905,10 @@ class MainWindow(QMainWindow):
         self.engine_combo.setItemText(0, self.t("eng_auto"))
         self.engine_combo.setItemText(1, self.t("eng_ketab"))
         self.engine_combo.setItemText(2, self.t("eng_none"))
+        self.para_lbl.setText(self.t("para_l"))
+        self.para_combo.setItemText(0, self.t("para_auto"))
+        self.para_combo.setItemText(1, self.t("para_indent"))
+        self.para_combo.setItemText(2, self.t("para_space"))
         self.title_lbl.setText(self.t("title_l"))
         self.title_edit.setPlaceholderText(self.t("title_ph"))
         self.author_lbl.setText(self.t("author_l"))
@@ -1041,6 +1072,7 @@ class MainWindow(QMainWindow):
             "keep_notes": self.notes.isChecked(),
             "formats": fmts,
             "ocr_engine": self.engine_combo.currentData() or "auto",
+            "paragraph_style": self.para_combo.currentData() or "auto",
         }
         self.last_output = None
         self._done_count = 0

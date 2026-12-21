@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from . import APP_DISPLAY_NAME, __version__, ketab_engine, paths
-from .convert import VALID_ENGINES, convert
+from .convert import VALID_ENGINES, VALID_PARA_STYLES, convert
 from .fonts import discover
 
 _AGREE_OK = 0.85
@@ -39,6 +39,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_ENGINES,
         default="auto",
         help="OCR engine: auto (default), ketab, none, tesseract",
+    )
+    p.add_argument(
+        "--paragraph-style",
+        choices=VALID_PARA_STYLES,
+        default="auto",
+        help="Paragraph layout: auto (match book), indent (RTL first-line), or space (gap between paragraphs)",
     )
     p.add_argument("--title", default="", help="Document title")
     p.add_argument("--author", default="", help="Author name")
@@ -179,6 +185,7 @@ def main(argv=None) -> int:
             keep_notes=not args.no_notes,
             use_ocr=not args.no_ocr,
             ocr_engine="none" if args.no_ocr else args.engine,
+            paragraph_style=args.paragraph_style,
             want_preview=args.preview,
             output_format=args.format,
             progress=progress,

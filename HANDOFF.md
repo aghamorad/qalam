@@ -1,7 +1,7 @@
 # Qalam — Persian OCR & Converter (`HANDOFF.md`)
 
 **Updated:** 2026-12-21  
-**Version:** `0.3.0` (`aghamorad/qalam`, `main`)
+**Version:** `0.3.1` (`aghamorad/qalam`, `main`)
 
 ## Objective
 Upgrade Qalam from v0.2.0 (Tesseract-only fallback, EPUB/MOBI only, scattered `QSettings`, link-only updater) into **Qalam — Persian OCR & Converter v0.3.0** (`قلم — نویسه‌خوان و تبدیل‌گر فارسی`) backed by **`ketab-ocr` v1.8.1** (Apache-2.0 ONNX), multi-format RTL exporters (EPUB 3, Word `.docx`, Markdown `.md`, HTML, Searchable PDF, optional MOBI), single-root observability, Trash-safe uninstallation, and fail-closed 1-click in-app self-updating.
@@ -26,6 +26,13 @@ Upgrade Qalam from v0.2.0 (Tesseract-only fallback, EPUB/MOBI only, scattered `Q
 - Repo: `/Users/Morad/C3PO/Qalam`
 - Venv: `/Users/Morad/C3PO/Qalam/.venv` (Python 3.12 + `ketab-ocr==1.8.1` + `PySide6==6.12.1`)
 - App data & models: `~/Library/Application Support/Qalam/` (`models/ketab-ocr/`, `223.15 MB`)
+
+## Verified v0.3.1 Polish (Real 92-Page *Malakut* Stress Test)
+- Full 92-page scanned 1972 novel `صادقی، ملکوت (۱۳۴۰).pdf` converted in **`56.0s`** into all 5 RTL formats (`EPUB`, `DOCX`, `MD`, `HTML`, `Searchable PDF`): `857` blocks, `27` headings, `26` EPUB chapters, cover art preserved.
+- Auto-detected **`indent`** mode directly from scanned right-edge bounding boxes (`x2` offset) across **both EPUB (`text-indent: 1.6em; margin-top: 0`) and Word `.docx` (`firstLine="360"`, `after="0"`)** — single-style rule enforced (never indent + gap together!).
+- Added bilingual **Paragraphs / پاراگراف‌ها** selector (`Auto` / `First-line indent` / `Space between paragraphs`) in GUI and `--paragraph-style` in CLI.
+- Fixed `.titlepage` CSS centering specificity (`.titlepage p, .titlepage .book-title, .titlepage .book-author`), preserved Persian dialogue dashes (`ـ ` → `– `) before tatweel stripping, added safe punctuation-spacing cleanup (ellipses preserved), and added unique chapter-header rescue for single-occurrence `Role.HEADER` openers.
+- Verified: `check_harness.py` PASS (`v0.3.1`), `pytest -v` (`6 passed`), all 6 legacy suites PASS, visual screenshots inspected for centered title page, indented *Malakut* prose, and EN Light / FA Dark UI.
 
 ## Open / Optional Next Steps
 - Package & release `v0.3.0` universal/arm64 `.app` zip + `SHA256SUMS.txt` on GitHub so packaged Macs can self-update directly.

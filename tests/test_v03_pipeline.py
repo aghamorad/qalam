@@ -229,3 +229,50 @@ def test_ketab_ocr_end_to_end_scanned_pdf(tmp_path):
     assert "Cambridge University Press" in md
     # Footnote must appear AFTER the table!
     assert md.index("| قاجار |") < md.index("پانوشت آزمایشی")
+
+
+def test_v031_typography_and_header_polish(tmp_path):
+    from persian_ebook.render import css
+
+    # 1. Punctuation spacing cleanup preserves ellipses while fixing Persian spaces.
+    assert ketab_engine.clean_ocr_punctuation("دوستانش ، بود . گفت : عالی ؟") == "دوستانش، بود. گفت: عالی؟"
+    assert ketab_engine.clean_ocr_punctuation("البته . . . شاید") == "البته . . . شاید"
+
+    # 2. Dialogue dash preservation before tatweel stripping.
+    from persian_ebook.normalize import NormalizeOptions
+    opts_n = NormalizeOptions(zwnj_mi_prefix=False)
+    assert ketab_engine._norm_text("ـ خیلی خوب ، این هم شهر !", opts_n, is_dialogue_start=True) == "– خیلی خوب، این هم شهر!"
+
+    # 3. Titlepage CSS centers both title and author explicitly.
+    rendered_css = css(RenderOptions(paragraph_style="indent"), paragraph_style="space")
+    assert ".titlepage .book-author" in rendered_css
+    assert "text-indent: 1.6em;" in rendered_css
+    assert "margin-top: 0.62em;" not in rendered_css
+
+    # 4. DOCX commits cleanly to ONE style (indent OR space, never both).
+    st = _sample_structure()
+    indent_docx = exporters.write_docx(st, tmp_path / "indent.docx", RenderOptions(paragraph_style="indent"))
+    space_docx = exporters.write_docx(st, tmp_path / "space.docx", RenderOptions(paragraph_style="space"))
+    with zipfile.ZipFile(indent_docx) as zi:
+        si = zi.read("word/styles.xml").decode("utf-8")
+        di = zi.read("word/document.xml").decode("utf-8")
+    with zipfile.ZipFile(space_docx) as zs:
+        ss = zs.read("word/styles.xml").decode("utf-8")
+    assert '<w:ind w:firstLine="360"/>' in si and '<w:spacing w:after="0"' in si
+    assert '<w:ind w:firstLine="0"/>' in di  # opening paragraph after heading sits flush
+    assert '<w:ind w:firstLine="0"/>' in ss and '<w:spacing w:after="140"' in ss
+
+    # 5. Unique top-margin chapter header is rescued; repeating running header is dropped.
+    from ketab_ocr.book.page import Line as KLine, Page as KPage
+    from ketab_ocr.book.roles import Role
+    p1 = KPage("p1", 1200, 2000, [
+        KLine((10, 60, 240, 160), "-فصل اول", "-فصل اول", Role.HEADER, False),
+        KLine((500, 100, 700, 160), "ملکوت", "ملکوت", Role.HEADER, False),
+    ], [0, 1], [], [])
+    p2 = KPage("p2", 1200, 2000, [
+        KLine((500, 100, 700, 160), "ملکوت", "ملکوت", Role.HEADER, False),
+    ], [0], [], [])
+    rescued = ketab_engine._rescue_chapter_headers([p1, p2])
+    assert rescued == 1
+    assert p1.lines[0].role == Role.HEADING and p1.lines[0].text == "فصل اول"
+    assert p1.lines[1].role == Role.HEADER and p2.lines[0].role == Role.HEADER
