@@ -61,7 +61,7 @@ MI_EXCEPTIONS = {
     "میان", "میز", "میزان", "میلی", "میلیون", "میلیارد", "مینا", "میرا", "میراث",
     "میوه", "میکا", "میکرب", "میکروسکوپ", "میگو", "میدان", "میل", "میله", "میم",
     "مینی", "میهن", "میخ", "میر", "میزبان", "میکرو", "میانگین", "میانسال",
-    "نمیان", "میزنم",
+    "نمیان",
 }
 
 # Suffixes where an inserted ZWNJ is usually right but occasionally splits a stem.
@@ -299,10 +299,10 @@ def _collapse_keep_ends(text: str) -> str:
 
 
 def collapse_whitespace(text: str, strip: bool = True) -> str:
-    if not strip:
-        return _collapse_keep_ends(text)
     text = text.replace(" ", " ")
     text = text.replace("​", "")
+    if not strip:
+        return _collapse_keep_ends(text)
     text = "\n".join(" ".join(line.split()) for line in text.split("\n"))
     while "\n\n\n" in text:
         text = text.replace("\n\n\n", "\n\n")

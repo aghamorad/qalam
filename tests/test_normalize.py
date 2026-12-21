@@ -59,6 +59,7 @@ check("miravam split", normalize("میروم"), "می" + ZWNJ + "روم")
 check("nemikhanam split", normalize("نمیخواهم"), "نمی" + ZWNJ + "خواهم")
 check("miyan NOT split", normalize("میان"), "میان")
 check("miz NOT split", normalize("میز"), "میز")
+check("mizanam split", normalize("میزنم"), "می" + ZWNJ + "زنم")
 check("existing ZWNJ left alone", normalize("می" + ZWNJ + "رود"),
       "می" + ZWNJ + "رود")
 
@@ -117,6 +118,8 @@ check("leading space on a span kept", normalize(" ایبسن", FRAG), " ایبس
 check("bare separator span survives", normalize(" ", FRAG), " ")
 check("interior runs still collapse", normalize("a   b", FRAG), "a b")
 check("both ends kept at once", normalize(" a  b ", FRAG), " a b ")
+check("fragment strips ZWSP", normalize("ک\u200bتاب ", FRAG), "کتاب ")
+check("fragment normalizes NBSP", normalize("a\u00a0b ", FRAG), "a b ")
 check_true("default still trims", normalize(" a ") == "a")
 
 print("\nopt-in rules")
