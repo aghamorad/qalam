@@ -38,13 +38,19 @@ IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff",
 
 MODEL_FILES: tuple[tuple[str, str], ...] = (
     ("config.json", "Model config"),
-    ("models/v10.onnx", "Persian text reader (v10)"),
+    ("models/v10.onnx", "Persian text reader (v10 — modern/photos)"),
+    ("models/v7.onnx", "Persian text reader (v7 — scanned books)"),
     ("book/lines.onnx", "Text line detector"),
     ("book/layout.onnx", "Page layout detector (Docling Heron)"),
     ("book/couplets.onnx", "Poetry couplet matcher"),
     ("book/english.onnx", "English line reader"),
     ("book/tables.onnx", "Table grid detector"),
 )
+
+# Scanned-book rendering targets verified on 1972 lead-type scans (Malakut):
+# 300 DPI / 3200 px with v7 cut vintage-scan errors sharply vs 200 DPI + v10.
+SCAN_DPI = 300
+SCAN_MAX_SIDE = 3200
 
 # Headings whose height differs by more than this ratio are separate tiers
 # (e.g., H1 chapter title above H2 section heading), not wrapped lines.
@@ -528,6 +534,38 @@ def _pages_to_structure(pages, asset_dir: Path, keep_notes: bool = True) -> Stru
     )
 
 
+def _iter_pages_hi_res(source: Path, page_nums: list[int] | None, is_pdf: bool):
+    """Render PDF pages at 300 DPI (up to 3200 px) for maximum Persian OCR accuracy."""
+    from ketab_ocr.book.source import PageImage, _is_scan, colour_or_gray, iter_pages
+    from ketab_ocr.book.page import Source
+
+    if not is_pdf:
+        yield from iter_pages(source, None)
+        return
+
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(str(source))
+    try:
+        numbers = page_nums or range(1, len(pdf) + 1)
+        for number in numbers:
+            if not 1 <= number <= len(pdf):
+                raise ValueError(f"{source.name} has {len(pdf)} pages, no page {number}")
+            page = pdf[number - 1]
+            width, height = page.get_size()
+            scale = min(SCAN_DPI / 72.0, SCAN_MAX_SIDE / max(width, height))
+            scan = _is_scan(page, width * height)
+            has_text = not scan and page.get_textpage().count_chars() > 20
+            image = colour_or_gray(page.render(scale=scale).to_pil())
+            yield PageImage(
+                f"{source.stem[:30]}_p{number:04d}",
+                image,
+                Source(str(source), number - 1, scale, has_text, scan),
+            )
+    finally:
+        pdf.close()
+
+
 def run_ketab_ocr(
     source: Path,
     work_dir: Path,
@@ -539,12 +577,14 @@ def run_ketab_ocr(
 ) -> tuple[Structure, int, int, Path | None, dict]:
     """Run Ketab OCR + Docling layout analysis on a PDF or image file.
 
+    PDFs automatically use the scanned-book specialist reader (``v7`` at 300 DPI),
+    while standalone images/screenshots use ``v10``.
+
     Returns ``(structure, pages_read, pages_total, searchable_pdf_path_or_None, asset_bytes_map)``.
     """
     from ketab_ocr.book.convert import load_models
     from ketab_ocr.book.layout.analyze import analyze_page
     from ketab_ocr.book.output.searchable_pdf import write_searchable_pdf
-    from ketab_ocr.book.source import iter_pages
 
     if progress:
         progress(0.04, "Checking OCR models…")
@@ -555,16 +595,17 @@ def run_ketab_ocr(
 
     m_dir = ensure_models(progress=dl_prog)
 
+    is_pdf = source.suffix.lower() == ".pdf"
+    reader_version = "v7" if is_pdf else "v10"
     if progress:
-        progress(0.28, "Loading Ketab OCR models…")
-    models = load_models(model_dir=m_dir)
+        progress(0.28, f"Loading Ketab OCR ({reader_version} + layout)…")
+    models = load_models(version=reader_version, model_dir=m_dir)
 
     assets_dir = work_dir / "assets"
     pages_dir = work_dir / "pages"
     assets_dir.mkdir(parents=True, exist_ok=True)
     pages_dir.mkdir(parents=True, exist_ok=True)
 
-    is_pdf = source.suffix.lower() == ".pdf"
     total_pages = 1
     page_nums: list[int] | None = None
     if is_pdf:
@@ -577,7 +618,7 @@ def run_ketab_ocr(
 
     limit = len(page_nums) if page_nums is not None else total_pages
     analyzed = []
-    for k, item in enumerate(iter_pages(source, page_nums if is_pdf else None)):
+    for k, item in enumerate(_iter_pages_hi_res(source, page_nums, is_pdf)):
         if progress:
             progress(
                 0.30 + 0.45 * (k / max(1, limit)),

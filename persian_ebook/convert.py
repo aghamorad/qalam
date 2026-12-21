@@ -295,11 +295,11 @@ def convert(source: str | Path, out_path: str | Path | None = None,
                     progress=step,
                 )
             )
-            engine_used = "ketab-ocr (v10 + layout)"
+            engine_used = "ketab-ocr (v7/v10 @ 300dpi + layout)"
             ocr_pages = pages_read
             scanned_pages = max(scanned_pages, pages_read)
             warnings.append(
-                f"{pages_read} page(s) read with Ketab OCR v10 + Docling layout analysis."
+                f"{pages_read} page(s) read with Ketab OCR ({'v7 @ 300 DPI' if not is_image else 'v10'}) + Docling layout analysis."
             )
             if not is_image:
                 try:

@@ -1,7 +1,7 @@
 # Qalam — Persian OCR & Converter (`HANDOFF.md`)
 
 **Updated:** 2026-12-21  
-**Version:** `0.3.1` (`aghamorad/qalam`, `main`)
+**Version:** `0.3.2` (`aghamorad/qalam`, `main`)
 
 ## Objective
 Upgrade Qalam from v0.2.0 (Tesseract-only fallback, EPUB/MOBI only, scattered `QSettings`, link-only updater) into **Qalam — Persian OCR & Converter v0.3.0** (`قلم — نویسه‌خوان و تبدیل‌گر فارسی`) backed by **`ketab-ocr` v1.8.1** (Apache-2.0 ONNX), multi-format RTL exporters (EPUB 3, Word `.docx`, Markdown `.md`, HTML, Searchable PDF, optional MOBI), single-root observability, Trash-safe uninstallation, and fail-closed 1-click in-app self-updating.
@@ -26,6 +26,11 @@ Upgrade Qalam from v0.2.0 (Tesseract-only fallback, EPUB/MOBI only, scattered `Q
 - Repo: `/Users/Morad/C3PO/Qalam`
 - Venv: `/Users/Morad/C3PO/Qalam/.venv` (Python 3.12 + `ketab-ocr==1.8.1` + `PySide6==6.12.1`)
 - App data & models: `~/Library/Application Support/Qalam/` (`models/ketab-ocr/`, `223.15 MB`)
+
+## Verified v0.3.2 Accuracy Pass (`v7 @ 300 DPI` for Scanned Books)
+- Benchmarked `v10`, `v7` (scanned books), and `v8` (classical) at `200 DPI` vs `300 DPI` on real 1972 *Malakut* errors (`0/9` fixed for `v10 @ 200`, `3/9` for `v10 @ 300`, **`5/9` for `v7 @ 300`**; 3-model confidence voting gave no extra gain over `v7 @ 300`, so kept simple).
+- Full 92-page *Malakut* before (`v10 @ 200 DPI`) vs after (`v7 @ 300 DPI`, `92.5s`): **`8/12` tracked vintage-scan typos fixed** (`آقای 98/98`, `می‌دانست 31/31`, `کاری 21/21`, `تغییری 2/2`, `خنده‌دار`, `اینجور`, `جسپپ‌خاری`, `فصل شتم`), **stray Latin noise `1 → 0`**, Arabic `ي`/`ك`/`ى` `0`, words recovered `23,170 → 23,238`.
+- Added `models/v7.onnx` to `MODEL_FILES` (`8/8` models, `235 MiB` / `246 MB` total); PDFs now use `v7 @ 300 DPI / 3200 px`, while standalone images/screenshots stay on `v10`.
 
 ## Verified v0.3.1 Polish (Real 92-Page *Malakut* Stress Test)
 - Full 92-page scanned 1972 novel `صادقی، ملکوت (۱۳۴۰).pdf` converted in **`56.0s`** into all 5 RTL formats (`EPUB`, `DOCX`, `MD`, `HTML`, `Searchable PDF`): `857` blocks, `27` headings, `26` EPUB chapters, cover art preserved.
