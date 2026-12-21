@@ -1,3 +1,8 @@
-"""Persian PDF/text -> RTL EPUB and optional MOBI converter."""
+"""Qalam — Persian OCR & Converter (PDF/images -> RTL EPUB, DOCX, Markdown, HTML, searchable PDF)."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
+APP_NAME = "Qalam"
+APP_DISPLAY_NAME = "Qalam — Persian OCR & Converter"
+APP_DISPLAY_NAME_FA = "قلم — نویسه‌خوان و تبدیل‌گر فارسی"
+BUNDLE_ID = "ir.morad.qalam"
+GITHUB_REPO = "aghamorad/qalam"

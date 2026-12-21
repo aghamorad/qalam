@@ -1,0 +1,532 @@
+"""Lightweight local Persian OCR & layout engine backed by Ketab OCR (ONNX).
+
+All models are downloaded directly into ``paths.ketab_model_dir()``
+(``~/Library/Application Support/Qalam/models/ketab-ocr/``) — nothing is ever
+scattered into ``~/.cache/huggingface``. The models are Apache-2.0 ONNX files
+(~223 MB total) running cleanly on laptop CPU via ONNX Runtime with zero
+PyTorch dependency.
+
+This module turns ``ketab-ocr``'s analysed ``Page`` objects directly into
+Qalam's ``Structure`` model while fixing two layout edge cases discovered in
+local benchmarking:
+
+1. Stacked headings of clearly different heights (e.g. a large chapter title
+   immediately above a smaller section heading) are kept separate and assigned
+   distinct ``h1`` / ``h2`` / ``h3`` levels instead of merging into one line.
+2. Footnotes are flushed at the bottom of each page after body prose, couplets,
+   and tables, rather than interrupting a table.
+"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from collections import Counter
+from pathlib import Path
+from typing import Callable, Sequence
+
+from . import paths
+from .extract import Span
+from .normalize import NormalizeOptions, normalize
+from .structure import Block, Structure
+
+KETAB_REPO_ID = "iw4p/ketab-ocr"
+KETAB_REVISION = "v1.8.1"
+
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
+
+MODEL_FILES: tuple[tuple[str, str], ...] = (
+    ("config.json", "Model config"),
+    ("models/v10.onnx", "Persian text reader (v10)"),
+    ("book/lines.onnx", "Text line detector"),
+    ("book/layout.onnx", "Page layout detector (Docling Heron)"),
+    ("book/couplets.onnx", "Poetry couplet matcher"),
+    ("book/english.onnx", "English line reader"),
+    ("book/tables.onnx", "Table grid detector"),
+)
+
+# Headings whose height differs by more than this ratio are separate tiers
+# (e.g., H1 chapter title above H2 section heading), not wrapped lines.
+_HEADING_HEIGHT_SPLIT = 1.18
+
+
+def model_dir() -> Path:
+    return paths.ketab_model_dir()
+
+
+def models_status() -> dict:
+    """Return exact per-file install state and byte totals for Ketab OCR."""
+    root = model_dir()
+    files = []
+    present = 0
+    total_bytes = 0
+    for rel, label in MODEL_FILES:
+        p = root / rel
+        exists = p.is_file() and p.stat().st_size > 0
+        size = p.stat().st_size if exists else 0
+        if exists:
+            present += 1
+            total_bytes += size
+        files.append({
+            "file": rel,
+            "label": label,
+            "installed": exists,
+            "bytes": size,
+            "human": paths.format_bytes(size),
+        })
+    return {
+        "engine": "ketab-ocr",
+        "repo": KETAB_REPO_ID,
+        "revision": KETAB_REVISION,
+        "dir": str(root),
+        "installed_count": present,
+        "total_count": len(MODEL_FILES),
+        "ready": present == len(MODEL_FILES),
+        "total_bytes": total_bytes,
+        "total_human": paths.format_bytes(total_bytes),
+        "files": files,
+    }
+
+
+def is_available() -> bool:
+    """True when the ketab-ocr Python package is importable."""
+    try:
+        import ketab_ocr  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def ensure_models(progress: Callable[[float, str], None] | None = None) -> Path:
+    """Download any missing Ketab OCR ONNX files straight into App Support."""
+    from huggingface_hub import hf_hub_download
+
+    root = model_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    missing = [
+        (rel, label) for rel, label in MODEL_FILES
+        if not ((root / rel).is_file() and (root / rel).stat().st_size > 0)
+    ]
+    if not missing:
+        return root
+
+    total = len(missing)
+    for idx, (rel, label) in enumerate(missing):
+        if progress:
+            progress(idx / total, f"Downloading OCR model: {label} ({idx + 1}/{total})…")
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        hf_hub_download(
+            repo_id=KETAB_REPO_ID,
+            filename=rel,
+            revision=KETAB_REVISION,
+            local_dir=str(root),
+        )
+        if not target.is_file() or target.stat().st_size == 0:
+            raise RuntimeError(f"Failed to download OCR model file: {rel}")
+
+    if progress:
+        progress(1.0, "OCR models ready")
+    return root
+
+
+def _norm_text(text: str, opts: NormalizeOptions) -> str:
+    return normalize(text, opts) if text else ""
+
+
+def _line_height(box: Sequence[float]) -> float:
+    return max(1.0, float(box[3]) - float(box[1]))
+
+
+def _body_median_height(pages) -> float:
+    from ketab_ocr.book.roles import Role
+
+    heights = sorted(
+        _line_height(ln.box)
+        for p in pages
+        for ln in p.lines
+        if ln.role == Role.BODY and ln.text.strip()
+    )
+    if not heights:
+        return 24.0
+    return heights[len(heights) // 2]
+
+
+def _heading_level(height: float, body_h: float, tiers: list[float]) -> int:
+    """Map a heading's vertical ink height into h1..h3 cleanly."""
+    if len(tiers) >= 2:
+        # Compare against the tallest distinct heading tiers seen in the book.
+        for idx, tier_h in enumerate(tiers[:3]):
+            if height >= tier_h * 0.90:
+                return idx + 1
+        return 3
+    ratio = height / max(1.0, body_h)
+    if ratio >= 1.75:
+        return 1
+    if ratio >= 1.32:
+        return 2
+    return 3
+
+
+def _compute_heading_tiers(pages) -> list[float]:
+    """Cluster heading heights top-down into up to 3 tiers separated by 18%."""
+    from ketab_ocr.book.roles import Role
+
+    heights = sorted(
+        (_line_height(ln.box) for p in pages for ln in p.lines if ln.role == Role.HEADING),
+        reverse=True,
+    )
+    tiers: list[float] = []
+    for h in heights:
+        if not tiers or tiers[-1] / max(1.0, h) >= _HEADING_HEIGHT_SPLIT:
+            tiers.append(h)
+        if len(tiers) >= 3:
+            break
+    return tiers
+
+
+def _make_span(text: str, box=(0.0, 0.0, 0.0, 0.0), bold: bool = False) -> Span:
+    font = "Vazirmatn-Bold" if bold else "Vazirmatn"
+    return Span(
+        text=text,
+        size=round(_line_height(box), 1),
+        font=font,
+        flags=0,
+        bbox=tuple(float(v) for v in box),
+    )
+
+
+def _asset_to_block(asset, lines, page_no: int, asset_dir: Path, opts: NormalizeOptions) -> Block | None:
+    label = asset.label
+    caption = _norm_text(" ".join(lines[i].text for i in asset.caption_lines if 0 <= i < len(lines)), opts)
+    if label == "table" and asset.cells:
+        norm_rows = [[_norm_text(cell, opts) for cell in row] for row in asset.cells]
+        meta = {
+            "rows": norm_rows,
+            "spans": asset.spans or [],
+            "caption": caption,
+        }
+        return Block(kind="table", spans=[_make_span(caption)], page=page_no, meta=meta)
+
+    src_path = asset_dir / asset.file if asset.file else None
+    if src_path is None or not src_path.is_file():
+        return None
+    meta = {
+        "src": str(src_path),
+        "rel_src": f"assets/{asset.file}",
+        "caption": caption,
+        "label": label,
+    }
+    return Block(kind="figure", spans=[_make_span(caption)], page=page_no, meta=meta)
+
+
+def _pages_to_structure(pages, asset_dir: Path, keep_notes: bool = True) -> Structure:
+    """Convert analysed Ketab OCR pages into Qalam's clean Structure."""
+    from ketab_ocr.book.layout.book_rules import fix_book
+    from ketab_ocr.book.roles import OUT_OF_FLOW, Role
+
+    fix_book(pages)
+    opts = NormalizeOptions(
+        strip_bidi=True,
+        decompose_presentation_forms=True,
+        fold_arabic_to_persian=True,
+        persian_digits=True,
+        ascii_to_persian_digits=False,
+        drop_tatweel=True,
+        drop_zwj=True,
+        collapse_whitespace=True,
+        strip_whitespace=True,
+        repair_zwnj=True,
+        repair_brackets=True,
+        repair_harakat=True,
+        zwnj_mi_prefix=False,   # preserve printed Persian spacing from OCR
+    )
+
+    body_h = _body_median_height(pages)
+    tiers = _compute_heading_tiers(pages)
+    blocks: list[Block] = []
+    open_para: list[str] = []
+
+    def flush_para():
+        nonlocal open_para
+        if not open_para:
+            return
+        text = " ".join(part for part in open_para if part).strip()
+        open_para = []
+        if text:
+            blocks.append(Block(kind="p", spans=[_make_span(text)], page=current_page_no))
+
+    current_page_no = 0
+    for page_no, page in enumerate(pages):
+        current_page_no = page_no
+        lines = page.lines
+        partner = {a: b for a, b in page.pairs} | {b: a for a, b in page.pairs}
+        in_asset = {
+            i
+            for a in page.assets
+            if a.label in ("table", "picture") and not a.text
+            for i, ln in enumerate(lines)
+            if (a.box[0] <= (ln.box[0] + ln.box[2]) / 2 <= a.box[2]
+                and a.box[1] <= (ln.box[1] + ln.box[3]) / 2 <= a.box[3])
+        }
+        caption_lines = {i for a in page.assets for i in a.caption_lines}
+        pending_assets = sorted(range(len(page.assets)), key=lambda k: page.assets[k].box[1])
+        done: set[int] = set()
+        page_notes: list[str] = []
+        code_lines: list[str] = []
+
+        def flush_code():
+            if not code_lines:
+                return
+            blocks.append(Block(
+                kind="code",
+                spans=[_make_span("\n".join(code_lines))],
+                page=page_no,
+            ))
+            code_lines.clear()
+
+        def emit_assets_before(y_limit: float | None):
+            while pending_assets:
+                idx = pending_assets[0]
+                asset = page.assets[idx]
+                if y_limit is not None and asset.box[1] >= y_limit:
+                    break
+                pending_assets.pop(0)
+                flush_code()
+                flush_para()
+                blk = _asset_to_block(asset, lines, page_no, asset_dir, opts)
+                if blk is not None:
+                    blocks.append(blk)
+
+        order = list(page.order)
+        pos = 0
+        while pos < len(order):
+            i = order[pos]
+            pos += 1
+            if i in done or i in in_asset or i in caption_lines:
+                continue
+            line = lines[i]
+            if line.role in OUT_OF_FLOW:
+                continue
+            if line.role == Role.FOOTNOTE:
+                text = _norm_text(line.text, opts)
+                if not text:
+                    continue
+                if page_notes and not line.start:
+                    page_notes[-1] = f"{page_notes[-1]} {text}"
+                else:
+                    page_notes.append(text)
+                continue
+
+            emit_assets_before(float(line.box[1]))
+
+            if line.role == Role.CODE:
+                flush_para()
+                code_lines.append(line.text)
+                continue
+            flush_code()
+
+            if line.role == Role.POETRY and i in partner:
+                flush_para()
+                j = partner[i]
+                done.add(i)
+                done.add(j)
+                right = _norm_text(lines[i].text, opts)
+                left = _norm_text(lines[j].text, opts)
+                if right or left:
+                    blocks.append(Block(
+                        kind="poem",
+                        spans=[_make_span(f"{right}\n{left}", line.box)],
+                        page=page_no,
+                        meta={"pairs": [(right, left)]},
+                    ))
+                continue
+
+            if line.role == Role.HEADING:
+                flush_para()
+                h_cur = _line_height(line.box)
+                parts = [_norm_text(line.text, opts)]
+                done.add(i)
+                prev_box = line.box
+                # Merge consecutive heading lines ONLY when they look like a
+                # true wrapped heading: same height tier, tight gap, matching
+                # alignment (both centered or both right-aligned), and not a
+                # chapter title followed by a distinct subheading.
+                page_w = float(getattr(page, "width", 0) or 1)
+                def _is_centered(box) -> bool:
+                    return abs(((box[0] + box[2]) / 2.0) - (page_w / 2.0)) < page_w * 0.08
+                prev_centered = _is_centered(prev_box)
+                while pos < len(order):
+                    nxt_i = order[pos]
+                    if nxt_i in done or nxt_i in in_asset or nxt_i in caption_lines:
+                        pos += 1
+                        continue
+                    nxt = lines[nxt_i]
+                    if nxt.role != Role.HEADING:
+                        break
+                    h_nxt = _line_height(nxt.box)
+                    ratio = max(h_cur, h_nxt) / max(1.0, min(h_cur, h_nxt))
+                    gap = nxt.box[1] - prev_box[3]
+                    nxt_centered = _is_centered(nxt.box)
+                    # Different horizontal alignment = separate heading levels.
+                    if nxt_centered != prev_centered:
+                        break
+                    if ratio >= _HEADING_HEIGHT_SPLIT or gap >= 0.55 * h_cur or gap < -0.5 * h_cur:
+                        break
+                    # Don't merge two short lines starting with chapter/section cues.
+                    prev_w = prev_box[2] - prev_box[0]
+                    if not prev_centered and prev_w < page_w * 0.45:
+                        break
+                    parts.append(_norm_text(nxt.text, opts))
+                    done.add(nxt_i)
+                    prev_box = nxt.box
+                    pos += 1
+                title = " ".join(p for p in parts if p).strip()
+                if title:
+                    level = _heading_level(h_cur, body_h, tiers)
+                    blocks.append(Block(
+                        kind=f"h{level}",
+                        spans=[_make_span(title, line.box, bold=True)],
+                        page=page_no,
+                        level=level,
+                    ))
+                continue
+
+            if line.role == Role.CAPTION:
+                flush_para()
+                text = _norm_text(line.text, opts)
+                if text:
+                    blocks.append(Block(kind="caption", spans=[_make_span(text, line.box)], page=page_no))
+                continue
+
+            text = _norm_text(line.text, opts)
+            if not text:
+                continue
+            if line.start:
+                flush_para()
+            open_para.append(text)
+
+        flush_code()
+        emit_assets_before(None)
+        if page_notes:
+            flush_para()
+            if keep_notes:
+                for idx, note_text in enumerate(page_notes, start=1):
+                    blocks.append(Block(
+                        kind="note",
+                        spans=[_make_span(note_text)],
+                        page=page_no,
+                        meta={"note": f"{page_no + 1}_{idx}"},
+                    ))
+
+    flush_para()
+    sizes = Counter(b.kind for b in blocks)
+    return Structure(
+        blocks=blocks,
+        body_size=round(body_h, 1),
+        stats=dict(sizes),
+        paragraph_style="space",
+    )
+
+
+def run_ketab_ocr(
+    source: Path,
+    work_dir: Path,
+    *,
+    max_pages: int | None = None,
+    keep_notes: bool = True,
+    want_searchable_pdf: bool = False,
+    progress: Callable[[float, str], None] | None = None,
+) -> tuple[Structure, int, int, Path | None, dict]:
+    """Run Ketab OCR + Docling layout analysis on a PDF or image file.
+
+    Returns ``(structure, pages_read, pages_total, searchable_pdf_path_or_None, asset_bytes_map)``.
+    """
+    from ketab_ocr.book.convert import load_models
+    from ketab_ocr.book.layout.analyze import analyze_page
+    from ketab_ocr.book.output.searchable_pdf import write_searchable_pdf
+    from ketab_ocr.book.source import iter_pages
+
+    if progress:
+        progress(0.04, "Checking OCR models…")
+
+    def dl_prog(frac: float, msg: str):
+        if progress:
+            progress(0.04 + 0.22 * frac, msg)
+
+    m_dir = ensure_models(progress=dl_prog)
+
+    if progress:
+        progress(0.28, "Loading Ketab OCR models…")
+    models = load_models(model_dir=m_dir)
+
+    assets_dir = work_dir / "assets"
+    pages_dir = work_dir / "pages"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    pages_dir.mkdir(parents=True, exist_ok=True)
+
+    is_pdf = source.suffix.lower() == ".pdf"
+    total_pages = 1
+    page_nums: list[int] | None = None
+    if is_pdf:
+        import pypdfium2 as pdfium
+        pdf_doc = pdfium.PdfDocument(str(source))
+        total_pages = len(pdf_doc)
+        pdf_doc.close()
+        if max_pages is not None and max_pages > 0:
+            page_nums = list(range(1, min(max_pages, total_pages) + 1))
+
+    limit = len(page_nums) if page_nums is not None else total_pages
+    analyzed = []
+    for k, item in enumerate(iter_pages(source, page_nums if is_pdf else None)):
+        if progress:
+            progress(
+                0.30 + 0.45 * (k / max(1, limit)),
+                f"Reading page {k + 1}/{limit} with Ketab OCR…",
+            )
+        result = analyze_page(models, item.name, item.image, item.source)
+        for name, crop in result.crops.items():
+            crop.save(assets_dir / name)
+        if want_searchable_pdf and item.source is not None and item.source.scan:
+            item.image.save(pages_dir / f"{item.name}.jpg", quality=85)
+        analyzed.append(result.page)
+
+    if progress:
+        progress(0.76, "Building RTL headings, tables & structure…")
+    structure = _pages_to_structure(analyzed, assets_dir, keep_notes=keep_notes)
+
+    searchable_pdf: Path | None = None
+    if want_searchable_pdf and is_pdf:
+        candidate = work_dir / "searchable.pdf"
+        written = write_searchable_pdf(analyzed, pages_dir, candidate)
+        if written and candidate.is_file():
+            searchable_pdf = candidate
+
+    asset_bytes: dict[str, bytes] = {}
+    for b in structure.blocks:
+        if b.kind == "figure":
+            src = Path(b.meta.get("src") or "")
+            if src.is_file():
+                asset_bytes[f"assets/{src.name}"] = src.read_bytes()
+
+    return structure, len(analyzed), total_pages, searchable_pdf, asset_bytes
+
+
+def copy_assets_beside(asset_bytes: dict[str, bytes], target_dir: Path) -> None:
+    """Write extracted figures into ``target_dir/assets/`` for HTML/Markdown."""
+    if not asset_bytes:
+        return
+    for rel, data in asset_bytes.items():
+        dest = target_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+
+
+def cleanup_temp(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def make_work_dir() -> Path:
+    base = paths.cache_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="run-", dir=str(base)))

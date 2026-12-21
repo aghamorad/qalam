@@ -22,6 +22,7 @@ a real XML parser, and an unclosed tag or a bare `&` fails the whole book.
 import html
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .structure import Block, Structure
 
@@ -87,6 +88,44 @@ def block_xhtml(block: Block, opts: RenderOptions) -> str:
 
     if kind == "rule":
         return "      <hr/>"
+    if kind == "table":
+        rows = block.meta.get("rows") or []
+        if not rows:
+            return ""
+        spans = block.meta.get("spans") or []
+        caption = _clean(block.meta.get("caption") or "")
+        cap_html = f"<caption>{esc(caption)}</caption>" if caption else ""
+        trs = []
+        for r_i, row in enumerate(rows):
+            tag = "th" if r_i == 0 else "td"
+            cells = []
+            for k, cell in enumerate(row):
+                attrs = ""
+                if r_i < len(spans) and k < len(spans[r_i]):
+                    rs, cs = spans[r_i][k]
+                    if rs > 1:
+                        attrs += f' rowspan="{rs}"'
+                    if cs > 1:
+                        attrs += f' colspan="{cs}"'
+                cells.append(f"<{tag}{attrs}>{esc(str(cell))}</{tag}>")
+            trs.append(f"        <tr>{''.join(cells)}</tr>")
+        return f"      <table dir=\"rtl\">{cap_html}\n" + "\n".join(trs) + "\n      </table>"
+    if kind == "code":
+        code = "".join(s.text for s in block.spans).rstrip("\n")
+        if not code:
+            return ""
+        return f'      <pre dir="ltr"><code>{esc(code)}</code></pre>'
+    if kind == "figure":
+        rel_src = block.meta.get("rel_src") or ""
+        caption = _clean(block.meta.get("caption") or block.text)
+        if not rel_src:
+            return f'      <p class="caption">{esc(caption)}</p>' if caption else ""
+        img_prefix = "../" if opts.chapter_break_at >= 0 else ""
+        src = f"{img_prefix}{rel_src}" if not rel_src.startswith("data:") else rel_src
+        cls = ' class="ornament"' if block.meta.get("label") == "ornament" else ""
+        cap = f"\n        <figcaption>{esc(caption)}</figcaption>" if caption else ""
+        return (f'      <figure{cls}>\n        <img src="{esc(src)}" alt="{esc(caption)}"/>'
+                f'{cap}\n      </figure>')
     if not _clean(block.text):
         return ""
 
@@ -104,6 +143,13 @@ def block_xhtml(block: Block, opts: RenderOptions) -> str:
         return (f'      <aside class="note" epub:type="footnote"'
                 f' role="doc-footnote" id="fn{number}">{inner}</aside>')
     if kind == "poem":
+        pairs = block.meta.get("pairs")
+        if pairs:
+            rows = "".join(
+                f'\n        <div class="beyt"><span>{esc(r)}</span><span>{esc(l)}</span></div>'
+                for r, l in pairs
+            )
+            return f'      <div class="poem">{rows}\n      </div>'
         lines = [_clean(s) for s in "".join(s.text for s in block.spans).split("\n")]
         body = "".join(f"\n        <span class=\"verse\">{esc(l)}</span><br/>"
                        for l in lines if l)
@@ -333,6 +379,61 @@ hr.footnote-sep {{
 }}
 
 .poem .verse {{ display: inline-block; }}
+.poem .beyt {{
+  display: flex;
+  justify-content: space-between;
+  gap: 1.5em;
+  margin: 0.25em 1.2em;
+}}
+.poem .beyt span {{
+  width: 48%;
+  text-align: center;
+}}
+
+table {{
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.2em auto;
+  font-size: 0.94em;
+}}
+table caption {{
+  caption-side: top;
+  font-size: 0.92em;
+  opacity: 0.85;
+  margin-bottom: 0.45em;
+}}
+th, td {{
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  padding: 0.45em 0.65em;
+  text-align: center;
+  vertical-align: middle;
+}}
+th {{
+  font-weight: bold;
+  background: rgba(19, 64, 68, 0.08);
+}}
+
+pre {{
+  text-align: left;
+  background: rgba(128, 128, 128, 0.12);
+  padding: 0.8em 1em;
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 0.88em;
+  line-height: 1.5;
+}}
+
+figure {{
+  text-align: center;
+  margin: 1.4em 0;
+}}
+figure img {{ max-width: 100%; height: auto; }}
+figure.ornament img {{ max-height: 2.2em; }}
+figcaption {{
+  font-size: 0.88em;
+  opacity: 0.82;
+  margin-top: 0.45em;
+}}
 
 .caption {{
   font-size: 0.9em;
@@ -416,13 +517,15 @@ def chapter_xhtml(chapter: Chapter, opts: RenderOptions, embed_faces: str = "",
 
 
 def preview_html(structure: Structure, opts: RenderOptions,
-                 font_files: dict | None = None) -> str:
+                 font_files: dict | None = None,
+                 asset_bytes: dict[str, bytes] | None = None) -> str:
     """A single self-contained HTML file of the whole book, for looking at in a
     browser. This is the only way to see whether the typography is right before
     it is sealed inside an EPUB, so it gets the same CSS the EPUB gets - and the
     font has to be inlined, since a preview has no font directory to point at.
     """
     import base64
+    from dataclasses import replace as dc_replace
 
     def inline(path):
         mime = {"otf": "font/otf", "ttc": "font/collection"}.get(
@@ -433,8 +536,35 @@ def preview_html(structure: Structure, opts: RenderOptions,
     faces = font_faces_css(font_files or {}, opts.font_family or "Persian Book",
                            inline)
     assign_anchors(split_chapters(structure.blocks, opts.chapter_break_at))
-    body = [block_xhtml(b, opts) for b in structure.blocks]
-    parts = "\n".join(x for x in body if x)
+    preview_opts = dc_replace(opts, chapter_break_at=-1)
+    parts_list: list[str] = []
+    previous = ""
+    assets = asset_bytes or {}
+    for b in structure.blocks:
+        if b.kind == "figure":
+            rel = b.meta.get("rel_src") or ""
+            raw = assets.get(rel)
+            if raw:
+                ext = Path(rel).suffix.lstrip(".").lower() or "png"
+                if ext == "jpg":
+                    ext = "jpeg"
+                b_copy = type(b)(
+                    kind=b.kind, spans=b.spans, page=b.page, level=b.level,
+                    anchor=b.anchor,
+                    meta={**b.meta, "rel_src": f"data:image/{ext};base64,{base64.b64encode(raw).decode('ascii')}"},
+                )
+                xhtml = block_xhtml(b_copy, preview_opts)
+            else:
+                xhtml = block_xhtml(b, preview_opts)
+        else:
+            xhtml = block_xhtml(b, preview_opts)
+        if not xhtml:
+            continue
+        if b.kind == "note" and previous != "note":
+            parts_list.append('      <hr class="footnote-sep"/>')
+        parts_list.append(xhtml)
+        previous = b.kind
+    parts = "\n".join(parts_list)
     title_page = titlepage_html(opts)
     if title_page:
         parts = title_page + "\n" + parts
@@ -442,10 +572,15 @@ def preview_html(structure: Structure, opts: RenderOptions,
 <html lang="{opts.language}" dir="rtl">
 <head>
 <meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
 <title>{esc(opts.title or "preview")}</title>
 <style>
 {css(opts, faces, structure.paragraph_style)}
-body {{ max-width: 34em; margin: 0 auto; padding: 2.5em 1em 6em; }}
+body {{ max-width: 38em; margin: 0 auto; padding: 2.5em 1.25em 6em; color: #1b2224; background: #fbfaf7; }}
+@media (prefers-color-scheme: dark) {{
+  body {{ color: #e9eeef; background: #14191a; }}
+  th {{ background: rgba(45, 212, 191, 0.12); }}
+}}
 </style>
 </head>
 <body dir="rtl">

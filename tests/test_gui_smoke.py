@@ -1,13 +1,7 @@
-#!/usr/bin/env python3
-"""Headless smoke test for the GUI's wiring.
+"""Headless smoke test for Qalam — Persian OCR & Converter GUI wiring."""
 
-Run: QT_QPA_PLATFORM=offscreen python tests/test_gui_smoke.py [sample.pdf]
+from __future__ import annotations
 
-Drives the real MainWindow through a real conversion on the offscreen platform,
-so it catches the failures a pipeline test cannot see: a signal connected to the
-wrong slot, a worker thread that never emits, progress that never advances.
-Needs a sample PDF; without one it only checks that the window builds.
-"""
 import os
 import sys
 import tempfile
@@ -16,105 +10,96 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from PySide6.QtCore import QSettings, QTimer                   # noqa: E402
-from PySide6.QtWidgets import QApplication                     # noqa: E402
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QApplication
 
-from persian_ebook import __version__                           # noqa: E402
-from persian_ebook.gui import MainWindow                       # noqa: E402
+from persian_ebook import APP_DISPLAY_NAME, APP_DISPLAY_NAME_FA, __version__, paths
+from persian_ebook.gui import MainWindow, StorageDialog
+from persian_ebook.updates import ReleaseInfo
 
-# The window persists language and font through QSettings, and a test that
-# toggles languages would otherwise overwrite the real user's preferences.
-test_prefs = QSettings(
-    str(Path(tempfile.mkdtemp(prefix="gui-smoke-")) / "prefs.ini"),
-    QSettings.IniFormat)
 
-sample = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-app = QApplication([])
-win = MainWindow(settings=test_prefs)
+def run_gui_smoke(sample: Path | None = None) -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="qalam-gui-smoke-"))
+    prev_dir = os.environ.get("QALAM_DATA_DIR")
+    os.environ["QALAM_DATA_DIR"] = str(tmp / "data")
+    try:
+        _run_gui_smoke_inner(sample, tmp)
+    finally:
+        if prev_dir is None:
+            os.environ.pop("QALAM_DATA_DIR", None)
+        else:
+            os.environ["QALAM_DATA_DIR"] = prev_dir
 
-assert win.font_combo.count() >= 1, "font combo did not populate"
-print(f"  pass  fonts listed ({win.font_combo.count() - 1} families)")
-assert not win.go.isEnabled(), "convert button enabled with an empty list"
-print("  pass  convert disabled with nothing to do")
 
-win.set_language("en")
-assert win.go.text() == "Convert", win.go.text()
-assert win.lang_en.isChecked()
-assert [win.format_combo.itemData(i) for i in range(win.format_combo.count())] == [
-    "epub", "mobi", "both"
-]
-print("  pass  english interface and output format choices")
-win.set_language("fa")
-assert win.lang_fa.isChecked()
-print("  pass  persian interface")
+def _run_gui_smoke_inner(sample: Path | None, tmp: Path) -> None:
+    prefs = paths.JsonSettings(tmp / "settings.json")
 
-# The version stamp, in both of its states. The window never asks GitHub in a
-# test - that only happens from main() - so the answer is fed in directly.
-assert win.version.text() == f"v{__version__}", win.version.text()
-assert win.version.property("out") == "false"
-assert win.checked is False, "window claimed to have checked without asking"
-assert win.check is None, "a window built in a test started a network check"
-print(f"  pass  version stamp reads {win.version.text()}")
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(settings=prefs)
 
-win.outdated = "9.9.9"
-win._paint_version()
-assert win.version.property("out") == "true", "stamp did not turn"
-assert "9.9.9" in win.version.text(), win.version.text()
-win.set_language("en")
-assert win.version.text() == "v9.9.9 IS OUT", win.version.text()
-print(f"  pass  stale stamp reads {win.version.text()}")
-win.outdated = ""
-win._paint_version()
-assert win.version.property("out") == "false"
-win.set_language("fa")
-print("  pass  stamp returns to plain")
+    assert win.font_combo.count() >= 1, "font combo did not populate"
+    assert not win.go.isEnabled(), "convert button enabled with empty list"
+    assert win.credit.text() in ("Made by Morad", "ساختهٔ مراد")
 
-# "no answer" and "you are current" are different answers, and only the second
-# may claim to be the latest release.
-win.set_language("en")
-win.outdated, win.checked = "", False
-assert "not been checked" in win._version_note(), win._version_note()
-win.checked = True
-assert "the latest release" in win._version_note(), win._version_note()
-win.outdated = "9.9.9"
-assert "A newer Qalam is out" in win._version_note(), win._version_note()
-win.outdated, win.checked = "", False
-win.set_language("fa")
-print("  pass  about dialog tells the three version states apart")
+    win.set_language("en")
+    assert win.windowTitle() == APP_DISPLAY_NAME
+    assert win.go.text() == "Convert"
+    assert app.layoutDirection() == Qt.LeftToRight
+    assert set(win.fmt_checks) == {"epub", "docx", "md", "html", "pdf", "mobi"}
 
-if sample:
-    assert sample.exists(), f"no such file: {sample}"
-    win.pages.setValue(6)
-    win.list.add_paths([sample])
-    win._refresh()
-    assert win.go.isEnabled(), "convert button stayed disabled after a drop"
-    print("  pass  convert enabled once a file is listed")
+    win.set_language("fa")
+    assert win.windowTitle() == APP_DISPLAY_NAME_FA
+    assert app.layoutDirection() == Qt.RightToLeft
 
-    state = {"timed_out": False}
-    win.start()
+    # Version & update banner states
+    win.set_language("en")
+    assert win.version.text() == f"v{__version__}"
+    assert win.banner.isHidden()
+    assert win.checked is False and win.check is None
+    assert "not completed" in win._version_note()
+    win.checked = True
+    assert "latest release" in win._version_note()
+    fake = ReleaseInfo("9.9.9", "v9.9.9", "Qalam-9.9.9.zip", "https://github.com/a/b", "https://github.com/a/c")
+    win._on_release_answer(fake)
+    assert not win.banner.isHidden()
+    assert "9.9.9" in win.version.text()
 
-    # Poll the window-owned thread instead of attaching test-only signals after
-    # start(). A tiny fixture can finish before a late signal connection lands.
-    poll = QTimer()
-    poll.setInterval(25)
-    poll.timeout.connect(lambda: app.quit() if win.thread is None else None)
-    poll.start()
+    # Storage & observability dialog builds cleanly without crashing
+    dlg = StorageDialog(win)
+    assert str(tmp / "data") in dlg.summary.text()
+    dlg.close()
 
-    timed_out = QTimer()
-    timed_out.setSingleShot(True)
-    timed_out.timeout.connect(
-        lambda: (state.update(timed_out=True), app.quit()))
-    timed_out.start(120_000)
+    if sample is not None:
+        assert sample.exists(), sample
+        win.pages.setValue(2)
+        win.list.add_paths([sample])
+        win._refresh()
+        assert win.go.isEnabled()
 
-    app.exec()
-    assert not state["timed_out"], "conversion never finished"
-    assert win.last_output is not None, f"conversion failed: {win.status.text()}"
-    assert win.last_output.exists(), "output file was not written"
-    assert win.reveal_btn.isEnabled(), "reveal button not enabled after success"
-    assert win.bar.value() == 1000, f"progress bar ended at {win.bar.value()}"
-    print(f"  pass  converted {win.last_output.name}")
-    print("  pass  progress bar reached 100%")
-    print(f"  pass  status line: {win.status.text()[:90]}")
+        state = {"timed_out": False}
+        win.start()
 
-print()
-print("all passed")
+        poll = QTimer()
+        poll.setInterval(25)
+        poll.timeout.connect(lambda: app.quit() if win.thread is None else None)
+        poll.start()
+
+        timeout = QTimer()
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(lambda: (state.update(timed_out=True), app.quit()))
+        timeout.start(120_000)
+
+        app.exec()
+        assert not state["timed_out"], "conversion timed out"
+        assert win.last_output is not None and win.last_output.exists(), win.status.text()
+        assert win.reveal_btn.isEnabled()
+
+
+def test_gui_smoke_headless():
+    run_gui_smoke(None)
+
+
+if __name__ == "__main__":
+    sample_arg = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    run_gui_smoke(sample_arg)
+    print("all passed")

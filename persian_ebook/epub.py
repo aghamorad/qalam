@@ -132,7 +132,7 @@ def _flatten(nodes):
 
 
 def _opf(chapters, opts, book_id: str, modified: str, font_names: list[str],
-         has_titlepage: bool) -> str:
+         has_titlepage: bool, asset_names: list[str] | None = None) -> str:
     manifest = [
         '    <item id="nav" href="nav.xhtml" '
         'media-type="application/xhtml+xml" properties="nav"/>',
@@ -152,6 +152,10 @@ def _opf(chapters, opts, book_id: str, modified: str, font_names: list[str],
     for key, name in font_names:
         manifest.append(f'    <item id="font-{key}" href="fonts/{name}" '
                         f'media-type="font/{Path(name).suffix.lstrip(".").lower()}"/>')
+    for idx, rel in enumerate(asset_names or [], start=1):
+        ext = Path(rel).suffix.lstrip(".").lower() or "png"
+        mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+        manifest.append(f'    <item id="asset-{idx}" href="{rel}" media-type="{mime}"/>')
 
     return f"""<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0"
@@ -178,7 +182,8 @@ def _opf(chapters, opts, book_id: str, modified: str, font_names: list[str],
 
 
 def build(structure: Structure, out_path: str | Path, opts: RenderOptions,
-          font: FontChoice | None = None) -> Path:
+          font: FontChoice | None = None,
+          asset_bytes: dict[str, bytes] | None = None) -> Path:
     """Write the book. Returns the path written."""
     out_path = Path(out_path)
     face_files = _font_files(font)
@@ -242,7 +247,12 @@ def build(structure: Structure, out_path: str | Path, opts: RenderOptions,
         for key, p in face_files.items():
             add(f"OEBPS/fonts/{p.name}", p.read_bytes())
 
+        assets = asset_bytes or {}
+        asset_names = sorted(assets)
+        for rel in asset_names:
+            add(f"OEBPS/{rel}", assets[rel])
+
         add("OEBPS/content.opf",
-            _opf(chapters, opts, book_id, modified, fonts, has_titlepage))
+            _opf(chapters, opts, book_id, modified, fonts, has_titlepage, asset_names))
 
     return out_path

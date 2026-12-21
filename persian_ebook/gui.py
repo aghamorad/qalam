@@ -1,16 +1,14 @@
-"""PySide6 front end: drop PDFs in, get EPUBs out.
+"""PySide6 desktop UI for Qalam — Persian OCR & Converter.
 
-    python -m persian_ebook.gui
+Accepts PDFs and page images, runs clean PDFKit extraction or local Ketab OCR
+(v10 + Docling Heron layout), and exports properly formatted RTL EPUB 3, Word
+(.docx), Markdown (.md), standalone HTML, Searchable PDF, and optional MOBI.
 
-Two languages, both first class. The interface ships Persian and English and
-switches between them live, flipping the whole window's layout direction with
-it - a Persian interface that runs left-to-right, or an English one running
-right-to-left, is worse than either language on its own.
-
-The window owns no conversion logic. Everything lives in convert.convert, which
-this file calls on a worker thread - the same call the CLI makes - so the two
-front ends cannot drift apart.
+Zero scattered preferences: settings, OCR models, cache, and rotating logs all
+live under one self-contained folder (``~/Library/Application Support/Qalam``).
 """
+
+from __future__ import annotations
 
 import subprocess
 import sys
@@ -18,259 +16,292 @@ import time
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSettings, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase,
-                           QIcon, QPainter, QPalette, QPen, QPixmap)
+from PySide6.QtCore import QRectF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QPainter, QPalette,
+    QPen, QPixmap,
+)
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog,
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow,
-    QMessageBox, QProgressBar, QPushButton, QRadioButton, QSizePolicy,
-    QSplashScreen, QSpinBox, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QRadioButton, QSizePolicy, QSplashScreen, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from . import __version__
+from . import (
+    APP_DISPLAY_NAME, APP_DISPLAY_NAME_FA, APP_NAME, __version__,
+    ketab_engine, paths,
+)
+from .convert import SUPPORTED_INPUT_SUFFIXES, convert
+from .fonts import BUNDLED_DIR, PERSIAN_PROBE, FontChoice, discover
+from .updates import (
+    ReleaseInfo, UpdateError, can_self_replace, fetch_latest_release,
+    install_update, is_newer,
+)
 
-APP_NAME = "Qalam"
-APP_REPO = "https://github.com/aghamorad/qalam"
 DATA_DIR = Path(__file__).resolve().parent / "data"
 ICON_PNG = DATA_DIR / "icon-1024.png"
+SPLASH_MIN = 1.1
 
-# A splash that blinks past is worse than none; one that outstays its welcome is
-# worse still. This is the floor, not the duration - font discovery across a
-# few hundred families usually takes longer, and the splash is there so that
-# wait has something on screen.
-SPLASH_MIN = 1.6
+INPUT_FILTER = "PDF & Images (*.pdf *.png *.jpg *.jpeg *.webp *.tif *.tiff *.bmp)"
 
-from .convert import convert
-from .fonts import BUNDLED_DIR, PERSIAN_PROBE, FontChoice, discover
-from .updates import RELEASES, newer_than_mine
-
-PDF_FILTER_KEY = "PDF (*.pdf)"
-
+MORE_APPS_HTML = (
+    "<br><b>More Apps by Morad:</b><br>"
+    '<a href="https://github.com/aghamorad/Housekeeper">Housekeeper</a> · '
+    '<a href="https://github.com/aghamorad/virastar">Virastar</a> · '
+    '<a href="https://github.com/aghamorad/bookbind">Bookbind</a> · '
+    '<a href="https://github.com/aghamorad/routesweep">RouteSweep</a> · '
+    '<a href="https://github.com/aghamorad/MediaDock9">MediaDock 9</a>'
+)
 
 STRINGS = {
+    "en": {
+        "window": APP_DISPLAY_NAME,
+        "tagline": "Qalam — Persian OCR & Converter",
+        "subtitle": "Convert Persian PDFs and scans into clean, right-to-left EPUB, Word, Markdown, HTML, or Searchable PDF.",
+        "drop": "Drop Persian PDFs or page images here",
+        "drop_sub": "Supports PDF, PNG, JPG, WebP, TIFF — or click Add",
+        "add": "Add Files…",
+        "remove": "Remove",
+        "clear": "Clear",
+        "settings": "Output & OCR",
+        "formats_l": "Formats",
+        "fmt_epub": "EPUB",
+        "fmt_docx": "Word (.docx)",
+        "fmt_md": "Markdown (.md)",
+        "fmt_html": "HTML",
+        "fmt_pdf": "Searchable PDF",
+        "fmt_mobi": "MOBI (calibre)",
+        "fmt_none": "Select at least one output format.",
+        "engine_l": "Reading mode",
+        "eng_auto": "Auto (Recommended — OCR scans only)",
+        "eng_ketab": "Force OCR (Ketab OCR v10 + Layout)",
+        "eng_none": "Text layer only (never run OCR)",
+        "title_l": "Title",
+        "title_ph": "Optional — leave blank to read from file",
+        "author_l": "Author",
+        "author_ph": "Optional — leave blank to read from file",
+        "pages_l": "Pages",
+        "pages_all": "All pages",
+        "font_l": "Font",
+        "font_auto": "Automatic — best Persian font",
+        "font_pick": "Using “{name}” ({ok}/{total} Persian glyphs).",
+        "font_none": "No Persian font found; reader default will be used.",
+        "notes": "Keep footnotes",
+        "convert": "Convert",
+        "convert_n": "Convert {n} files",
+        "reveal": "Show Output",
+        "storage": "Storage && Logs",
+        "about": "About",
+        "credit": "Made by Morad",
+        "ready": "Ready",
+        "working": "Converting {n} file(s)…",
+        "result": "{name} — {pages} page(s), {heads} heading(s), {blocks} block(s) [{engine}]",
+        "failed_item": "{name} — {message}",
+        "all_ok": "Finished converting {n} file(s)",
+        "all_part": "{ok} converted, {failed} failed",
+        "close_q": "Conversion running",
+        "close_body": "A conversion is still running. Close Qalam anyway?",
+        "upd_banner": "A newer Qalam (v{v}) is ready.",
+        "upd_install": "Update & Install",
+        "upd_later": "Later",
+        "upd_working": "Downloading & verifying v{v}…",
+        "upd_done": "Updated to v{v}. Restarting…",
+        "upd_fail": "Update failed: {msg}",
+        "upd_current": "You are running v{mine}, the latest release.",
+        "upd_unknown": "Running v{mine}. Update check has not completed yet.",
+        "upd_source": "Running from source — update with git pull to stay current.",
+        "about_body": (
+            f"<b>{APP_DISPLAY_NAME} v{{v}}</b><br><br>"
+            "Reads Persian PDFs and scanned images right-to-left using Apple PDFKit "
+            "(for clean digital PDFs) and <b>Ketab OCR v10</b> with Docling layout "
+            "detection (headings, footnotes, poetry couplets, tables, and English lines) "
+            "running 100% locally on CPU.<br><br>"
+            "All settings, OCR models, and logs live in one folder:<br>"
+            "<code>~/Library/Application Support/Qalam</code><br><br>"
+            "<b>Made by Morad.</b>"
+            + MORE_APPS_HTML
+        ),
+        "dlg_title": "Storage, OCR Models & Logs",
+        "dlg_data": "Data folder: {path}\nTotal size: {total}  (models {models} · logs {logs} · cache {cache})",
+        "dlg_dl": "Download OCR Models",
+        "dlg_open": "Open Folder",
+        "dlg_log": "Refresh Log",
+        "dlg_clear_models": "Move Models to Trash",
+        "dlg_uninstall": "Remove All App Data…",
+        "dlg_close": "Close",
+        "dlg_confirm_models": "Move downloaded Ketab OCR models (~223 MB) to Trash? They can be downloaded again anytime.",
+        "dlg_confirm_data": "Move all Qalam settings, logs, caches, and OCR models to Trash?\n\nYour converted books will NOT be touched.",
+        "dlg_removed": "Moved {n} item(s) to Trash.",
+        "dlg_empty": "Nothing to remove — no leftover Qalam data found.",
+        "dlg_legacy": "Legacy leftovers found: {n}",
+        "dlg_no_legacy": "Legacy leftovers: none",
+        "installed": "Installed",
+        "missing": "Not downloaded",
+    },
     "fa": {
-        "window": "قلم — تبدیل پی‌دی‌اف فارسی",
-        "tagline": "پی‌دی‌اف فارسی را به EPUB یا MOBI راست‌به‌چپ تبدیل کنید",
-        "subtitle": "قلم ایپاب استاندارد می‌سازد؛ آی‌پد و کوبو مستقیم بازش می‌کنند و «ارسال به کیندل» آن را برای کیندل تبدیل می‌کند.",
-        "drop": "فایل‌های پی‌دی‌اف را اینجا رها کنید",
-        "drop_sub": "یا از دکمهٔ «افزودن» استفاده کنید",
-        "add": "افزودن…",
+        "window": APP_DISPLAY_NAME_FA,
+        "tagline": "قلم — نویسه‌خوان و تبدیل‌گر فارسی",
+        "subtitle": "پی‌دی‌اف و تصویر صفحه‌های فارسی را با چیدمان راست‌به‌چپ به EPUB، ورد، مارک‌داون، HTML یا پی‌دی‌اف قابل جست‌وجو تبدیل کنید.",
+        "drop": "فایل‌های پی‌دی‌اف یا تصویر صفحه را اینجا رها کنید",
+        "drop_sub": "پشتیبانی از PDF، PNG، JPG، WebP، TIFF — یا دکمهٔ افزودن را بزنید",
+        "add": "افزودن فایل…",
         "remove": "برداشتن",
         "clear": "خالی کردن",
-        "settings": "تنظیمات خروجی",
-        "format_l": "قالب خروجی",
-        "format_epub": "EPUB",
-        "format_mobi": "MOBI (KF8)",
-        "format_both": "EPUB + MOBI",
-        "format_note": "خروجی MOBI به calibre نیاز دارد و برای ارسال به کیندل توصیه نمی‌شود؛ EPUB را به Send to Kindle بدهید.",
+        "settings": "خروجی و نویسه‌خوانی",
+        "formats_l": "قالب‌ها",
+        "fmt_epub": "EPUB",
+        "fmt_docx": "Word (.docx)",
+        "fmt_md": "Markdown (.md)",
+        "fmt_html": "HTML",
+        "fmt_pdf": "PDF قابل جست‌وجو",
+        "fmt_mobi": "MOBI (calibre)",
+        "fmt_none": "دست‌کم یک قالب خروجی انتخاب کنید.",
+        "engine_l": "روش خواندن",
+        "eng_auto": "خودکار (پیشنهادی — OCR فقط برای اسکن‌ها)",
+        "eng_ketab": "همیشه OCR (موتور Ketab OCR v10 + تشخیص چیدمان)",
+        "eng_none": "فقط لایهٔ متن (بدون OCR)",
         "title_l": "عنوان",
-        "title_ph": "خالی بگذارید تا از خود فایل خوانده شود",
+        "title_ph": "اختیاری — خالی بگذارید تا از فایل خوانده شود",
         "author_l": "نویسنده",
-        "author_ph": "خالی بگذارید تا از خود فایل خوانده شود",
-        "pages_l": "تعداد صفحه",
-        "pages_all": "کتاب کامل",
-        "pages_other": "صفحه‌های اول",
-        "notes": "پانوشت‌ها بمانند",
-        "preview": "فایل پیش‌نمایش HTML هم بساز",
-        "font_l": "قلم متن",
-        "font_auto": "خودکار — بهترین قلم موجود",
-        "font_count": "{n} قلم روی این دستگاه پیدا شد.",
-        "font_none": "هیچ قلم فارسی پیدا نشد؛ خواننده از قلم خودش استفاده می‌کند.",
-        "font_pick": "به‌طور خودکار «{name}» انتخاب می‌شود.",
-        "font_selected": "«{name}» انتخاب شده است.",
-        "font_support": "پشتیبانی از {ok} نویسه از {total} نویسهٔ ویژهٔ فارسی.",
-        "font_free": "اجازهٔ بازتوزیع دارد.",
-        "font_paid": "مجوز بازتوزیع این قلم تأیید نشده؛ پیش از انتشار عمومی بررسی کنید.",
+        "author_ph": "اختیاری — خالی بگذارید تا از فایل خوانده شود",
+        "pages_l": "صفحه‌ها",
+        "pages_all": "همهٔ صفحه‌ها",
+        "font_l": "قلم",
+        "font_auto": "خودکار — بهترین قلم فارسی",
+        "font_pick": "انتخاب «{name}» ({ok} از {total} نویسهٔ فارسی).",
+        "font_none": "قلم فارسی پیدا نشد؛ قلم پیش‌فرض استفاده می‌شود.",
+        "notes": "پانوشت‌ها حفظ شوند",
         "convert": "تبدیل",
         "convert_n": "تبدیل {n} فایل",
         "reveal": "نمایش خروجی",
-        "ready": "آماده",
-        "working": "شروع {n} فایل…",
-        "result": "{name} — {pages} صفحه، {blocks} بلوک، {heads} سربخش، قلم {font}",
-        "failed_item": "{name} — {message}",
-        "all_ok": "{n} فایل تبدیل شد",
-        "all_part": "{ok} فایل تبدیل شد، {failed} ناموفق",
-        "close_q": "تبدیل در جریان است",
-        "close_body": "یک تبدیل در جریان است. پنجره بسته شود؟",
-        "bad_file": "فایل پیدا نشد: {path}",
+        "storage": "فضا و گزارش‌ها",
         "about": "درباره",
         "credit": "ساختهٔ مراد",
-        "version_tip": "این نسخه کدام است، و آیا نسخهٔ تازه‌تری منتشر شده.",
-        "version_out": "{v} منتشر شده",
-        "update_line": "نسخهٔ تازه‌تری از قلم منتشر شده — {out}. نسخهٔ شما {mine} است.",
-        "update_current": "نسخهٔ شما {mine} است و تازه‌ترین نسخه است.",
-        "update_unknown": "نسخهٔ شما {mine} است. نسخهٔ تازه بررسی نشده است.",
-        "get": "دریافت {v}",
-        "about_body": (
-            "<b>قلم {v}</b><br>"
-            "تبدیل‌کنندهٔ پی‌دی‌اف فارسی به ایپاب.<br><br>"
-            "پی‌دی‌اف‌های فارسی معمولاً چپ‌به‌راست حروف‌چینی شده‌اند و با "
-            "قلمی نوشته شده‌اند که هیچ کتاب‌خوانی ندارد. قلم آن‌ها را "
-            "راست‌به‌چپ می‌خواند، سربخش‌ها و پانوشت‌ها را نگه می‌دارد، یک "
-            "قلم فارسی را داخل خودِ فایل جای می‌دهد و ایپاب ۳ می‌سازد؛ "
-            "آی‌پد و کوبو آن را مستقیم باز می‌کنند؛ سرویس «ارسال به کیندل» "
-            "ایپاب را برای کیندل تبدیل می‌کند.<br><br>"
-            "برای «ارسال به کیندل»، ایپاب خروجی پیشنهادی است. خروجی MOBI "
-            "به‌صورت اختیاری و با calibre برای انتقال مستقیم ساخته می‌شود؛ "
-            "آمازون دیگر MOBI را برای Send to Kindle یا KDP نمی‌پذیرد.<br><br>"
-            "<b>ساختهٔ مراد.</b>"
-        ),
-    },
-    "en": {
-        "window": "Qalam — Persian PDF converter",
-        "tagline": "Turn Persian PDFs into right-to-left EPUB or MOBI",
-        "subtitle": "Qalam writes standard EPUB 3 files. iPad and Kobo open them "
-                    "directly; Send to Kindle accepts EPUB and converts it for Kindle.",
-        "drop": "Drop Persian PDFs here",
-        "drop_sub": "or use the Add button",
-        "add": "Add…",
-        "remove": "Remove",
-        "clear": "Clear",
-        "settings": "Output settings",
-        "format_l": "Output format",
-        "format_epub": "EPUB",
-        "format_mobi": "MOBI (KF8)",
-        "format_both": "EPUB + MOBI",
-        "format_note": "MOBI requires calibre. For Send to Kindle, use EPUB instead; Amazon no longer accepts MOBI there.",
-        "title_l": "Title",
-        "title_ph": "Leave empty to read it from the file",
-        "author_l": "Author",
-        "author_ph": "Leave empty to read it from the file",
-        "pages_l": "Pages",
-        "pages_all": "Whole book",
-        "pages_other": "First pages",
-        "notes": "Keep footnotes",
-        "preview": "Also write an HTML preview file",
-        "font_l": "Body font",
-        "font_auto": "Automatic — best installed font",
-        "font_count": "{n} font families found on this machine.",
-        "font_none": "No Persian font found; the reader will use its own.",
-        "font_pick": "Picking “{name}” automatically.",
-        "font_selected": "“{name}” selected.",
-        "font_support": "{ok} of {total} Persian-specific characters supported.",
-        "font_free": "Free to redistribute.",
-        "font_paid": "Redistribution license not verified — check the font license "
-                     "before publishing.",
-        "convert": "Convert",
-        "convert_n": "Convert {n} files",
-        "reveal": "Show output",
-        "ready": "Ready",
-        "working": "Starting {n} files…",
-        "result": "{name} — {pages} pages, {blocks} blocks, {heads} headings, "
-                  "font {font}",
+        "ready": "آماده",
+        "working": "در حال تبدیل {n} فایل…",
+        "result": "{name} — {pages} صفحه، {heads} تیتر، {blocks} بلوک [{engine}]",
         "failed_item": "{name} — {message}",
-        "all_ok": "{n} converted",
-        "all_part": "{ok} converted, {failed} failed",
-        "close_q": "Conversion running",
-        "close_body": "A conversion is still running. Close the window anyway?",
-        "bad_file": "No such file: {path}",
-        "about": "About",
-        "credit": "Made by Morad",
-        "version_tip": "Which version this is, and whether a newer one has been cut.",
-        "version_out": "{v} IS OUT",
-        "update_line": "A newer Qalam is out — {out}. You are running {mine}.",
-        "update_current": "You are running {mine}, the latest release.",
-        "update_unknown": "You are running {mine}. Whether a newer one is out has not been checked.",
-        "get": "Get {v}",
+        "all_ok": "{n} فایل با موفقیت تبدیل شد",
+        "all_part": "{ok} تبدیل شد، {failed} ناموفق",
+        "close_q": "تبدیل در جریان است",
+        "close_body": "یک تبدیل هنوز تمام نشده. پنجره بسته شود؟",
+        "upd_banner": "نسخهٔ تازهٔ قلم (v{v}) آماده است.",
+        "upd_install": "به‌روزرسانی و نصب",
+        "upd_later": "بعداً",
+        "upd_working": "در حال دریافت و بررسی امنیتی v{v}…",
+        "upd_done": "نسخهٔ v{v} نصب شد. در حال راه‌اندازی دوباره…",
+        "upd_fail": "به‌روزرسانی انجام نشد: {msg}",
+        "upd_current": "نسخهٔ شما (v{mine}) تازه‌ترین نسخه است.",
+        "upd_unknown": "نسخهٔ v{mine} — وضعیت به‌روزرسانی هنوز بررسی نشده.",
+        "upd_source": "اجرا از سورس — برای به‌روزرسانی از git pull استفاده کنید.",
         "about_body": (
-            "<b>Qalam {v}</b><br>"
-            "A Persian PDF → EPUB / MOBI converter.<br><br>"
-            "Persian PDFs are usually typeset left-to-right, in fonts no "
-            "e-reader owns. Qalam reads them right-to-left, keeps the "
-            "headings and footnotes, embeds a Persian font inside the file, "
-            "and writes a standard EPUB 3. iPad and Kobo open it directly; "
-            "Send to Kindle accepts EPUB and converts it for Kindle.<br><br>"
-            "EPUB is the recommended output for Send to Kindle. Optional MOBI "
-            "output is generated locally through calibre for direct sideloading; "
-            "Amazon no longer accepts MOBI for Send to Kindle or KDP.<br><br>"
-            "<b>Made by Morad.</b>"
+            f"<b>{APP_DISPLAY_NAME_FA} — نسخهٔ {{v}}</b><br><br>"
+            "فایل‌های پی‌دی‌اف و تصویر اسکن‌شدهٔ فارسی را با چیدمان واقعی راست‌به‌چپ می‌خواند: "
+            "پی‌دی‌اف‌های متنی با PDFKit و صفحه‌های اسکن‌شده با <b>Ketab OCR v10</b> "
+            "و تشخیص خودکار تیتر، پانوشت، شعر، جدول و عبارات انگلیسی (کاملاً محلی روی پردازنده).<br><br>"
+            "همهٔ تنظیمات، مدل‌های OCR و گزارش‌ها در یک پوشه نگهداری می‌شوند:<br>"
+            "<code>~/Library/Application Support/Qalam</code><br><br>"
+            "<b>ساختهٔ مراد.</b>"
+            + MORE_APPS_HTML
         ),
+        "dlg_title": "فضا، مدل‌های OCR و گزارش‌ها",
+        "dlg_data": "پوشهٔ داده‌ها: {path}\nحجم کل: {total}  (مدل‌ها {models} · گزارش {logs} · کش {cache})",
+        "dlg_dl": "دانلود مدل‌های OCR",
+        "dlg_open": "باز کردن پوشه",
+        "dlg_log": "تازه‌سازی گزارش",
+        "dlg_clear_models": "انتقال مدل‌ها به سطل زباله",
+        "dlg_uninstall": "پاک کردن همهٔ داده‌های قلم…",
+        "dlg_close": "بستن",
+        "dlg_confirm_models": "مدل‌های دانلودشدهٔ Ketab OCR (حدود ۲۲۳ مگابایت) به سطل زباله منتقل شوند؟ هروقت بخواهید دوباره دانلود می‌شوند.",
+        "dlg_confirm_data": "همهٔ تنظیمات، گزارش‌ها، کش و مدل‌های قلم به سطل زباله منتقل شوند؟\n\nکتاب‌های تبدیل‌شدهٔ شما دست‌نخورده می‌مانند.",
+        "dlg_removed": "{n} مورد به سطل زباله منتقل شد.",
+        "dlg_empty": "موردی برای پاک کردن نبود — هیچ فایل اضافه‌ای پیدا نشد.",
+        "dlg_legacy": "فایل‌های باقی‌ماندهٔ قدیمی: {n}",
+        "dlg_no_legacy": "فایل باقی‌ماندهٔ قدیمی: هیچ",
+        "installed": "نصب شده",
+        "missing": "دانلود نشده",
     },
 }
 
-# Colour tokens, light and dark. One stylesheet is built from whichever the
-# system is using; a single hard-coded palette looks broken in half the cases.
+# Warm Ink & Parchment + Deep Neyshabur Teal (distinct from generic AI purple/blue).
 THEMES = {
     "light": {
-        "bg": "#f4f5f7", "card": "#ffffff", "border": "#e2e5ea",
-        "text": "#1b1e23", "muted": "#6b7280", "field": "#ffffff",
-        "hover": "#eef1f5", "accent": "#2f6feb", "accent_hover": "#2459c4",
-        "accent_text": "#ffffff", "ok": "#1a7f4b", "bad": "#c0392b",
-        "warn": "#a86a00", "chunk": "#2f6feb", "track": "#e6e9ee",
+        "bg": "#f2f0eb", "card": "#fbfaf7", "border": "#d9d4ca",
+        "text": "#182122", "muted": "#5d6a6c", "field": "#ffffff",
+        "hover": "#e8e4db", "accent": "#0e5a5c", "accent_hover": "#094648",
+        "accent_text": "#ffffff", "ok": "#166e49", "bad": "#a63029",
+        "warn": "#8f5900", "track": "#dfdbd2", "banner": "#e4f0ef",
     },
     "dark": {
-        "bg": "#16181c", "card": "#22252a", "border": "#343840",
-        "text": "#e9ebee", "muted": "#969ba5", "field": "#1b1e22",
-        "hover": "#2b2f35", "accent": "#5b8def", "accent_hover": "#729df3",
-        "accent_text": "#0f1114", "ok": "#4fbf8b", "bad": "#e5736a",
-        "warn": "#e0a944", "chunk": "#5b8def", "track": "#2c3037",
+        "bg": "#111718", "card": "#192224", "border": "#2a373a",
+        "text": "#edf2f1", "muted": "#8fa0a3", "field": "#141c1e",
+        "hover": "#222e31", "accent": "#2bb8b0", "accent_hover": "#43cbc3",
+        "accent_text": "#0b1414", "ok": "#4fc793", "bad": "#ef7c73",
+        "warn": "#e6b050", "track": "#253134", "banner": "#162e30",
     },
 }
 
 QSS = """
 QWidget {{ color: {text}; }}
-QMainWindow, #root {{ background: {bg}; }}
-QLabel#tagline {{ font-size: 19px; font-weight: 600; }}
+QMainWindow, #root, QDialog {{ background: {bg}; }}
+QLabel#tagline {{ font-size: 20px; font-weight: 700; letter-spacing: -0.2px; }}
 QLabel#subtitle, QLabel#muted, QLabel#hint {{ color: {muted}; }}
-QLabel#hint {{ font-size: 13px; }}
-QLabel#status {{ color: {muted}; }}
-/* The version stamp: the only place the window ever mentions its own age. It
-   reads plain until the release check comes back and says a newer one is out. */
-QLabel#version {{
-    color: {muted}; font-size: 12px; padding: 2px 0;
-}}
-QLabel#version:hover {{ color: {accent}; }}
+QLabel#hint {{ font-size: 12px; }}
+QLabel#status {{ color: {muted}; font-size: 13px; }}
+QLabel#credit {{ color: {muted}; font-size: 11px; }}
+QLabel#version {{ color: {muted}; font-size: 12px; padding: 2px 4px; }}
 QLabel#version[out="true"] {{ color: {warn}; font-weight: 600; }}
-QLabel#version[out="true"]:hover {{ color: {warn}; }}
 QFrame#card {{
-    background: {card}; border: 1px solid {border}; border-radius: 12px;
+    background: {card}; border: 1px solid {border}; border-radius: 16px;
 }}
 QFrame#dropzone {{
-    background: {card}; border: 1px dashed {border}; border-radius: 12px;
+    background: {card}; border: 1.5px dashed {border}; border-radius: 16px;
+}}
+QFrame#banner {{
+    background: {banner}; border: 1px solid {accent}; border-radius: 12px;
 }}
 QListWidget {{
-    background: transparent; border: none; outline: none;
-    padding: 2px; font-size: 14px;
+    background: transparent; border: none; outline: none; font-size: 13px;
 }}
-QListWidget::item {{ padding: 7px 9px; border-radius: 7px; }}
+QListWidget::item {{ padding: 8px 10px; border-radius: 8px; }}
 QListWidget::item:hover {{ background: {hover}; }}
 QListWidget::item:selected {{ background: {accent}; color: {accent_text}; }}
-QLineEdit, QSpinBox, QComboBox {{
-    background: {field}; border: 1px solid {border}; border-radius: 8px;
-    padding: 7px 10px; min-height: 20px; font-size: 14px;
+QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {{
+    background: {field}; border: 1px solid {border}; border-radius: 10px;
+    padding: 6px 10px; min-height: 22px; font-size: 13px;
 }}
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus {{ border-color: {accent}; }}
-QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox::drop-down {{ border: none; width: 26px; background: transparent; }}
 QComboBox QAbstractItemView {{
     background: {card}; border: 1px solid {border};
     selection-background-color: {accent}; selection-color: {accent_text};
 }}
 QPushButton {{
-    background: {card}; border: 1px solid {border}; border-radius: 8px;
-    padding: 8px 16px; font-size: 14px; min-height: 20px;
+    background: {card}; border: 1px solid {border}; border-radius: 10px;
+    padding: 7px 14px; font-size: 13px; min-height: 22px;
 }}
 QPushButton:hover {{ background: {hover}; }}
 QPushButton:disabled {{ color: {muted}; border-color: {border}; }}
 QPushButton#primary {{
     background: {accent}; border-color: {accent}; color: {accent_text};
-    font-weight: 600; padding: 10px 26px;
+    font-weight: 600; padding: 10px 26px; min-height: 24px;
 }}
 QPushButton#primary:hover {{ background: {accent_hover}; }}
 QPushButton#primary:disabled {{
     background: {track}; border-color: {track}; color: {muted};
 }}
-QRadioButton, QCheckBox {{ font-size: 14px; padding: 2px 0; }}
+QPushButton#danger {{ color: {bad}; border-color: {bad}; }}
+QRadioButton, QCheckBox {{ font-size: 13px; padding: 2px 4px; }}
 QProgressBar {{
-    background: {track}; border: none; border-radius: 3px;
-    height: 6px; text-align: center;
+    background: {track}; border: none; border-radius: 4px; height: 7px;
 }}
-QProgressBar::chunk {{ background: {chunk}; border-radius: 3px; }}
+QProgressBar::chunk {{ background: {accent}; border-radius: 4px; }}
 """
 
 
 class DropList(QListWidget):
-    """A file list you can drop PDFs onto."""
+    """File list accepting PDFs and scanned page images."""
 
     changed = Signal()
 
@@ -290,17 +321,17 @@ class DropList(QListWidget):
 
     def dropEvent(self, event):
         added = self.add_paths(
-            Path(u.toLocalFile()) for u in event.mimeData().urls()
-            if u.isLocalFile())
+            Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()
+        )
         event.acceptProposedAction()
         if added:
             self.changed.emit()
 
-    def add_paths(self, paths) -> int:
+    def add_paths(self, items) -> int:
         have = {self.item(i).text() for i in range(self.count())}
         added = 0
-        for p in paths:
-            if p.suffix.lower() != ".pdf" or str(p) in have:
+        for p in items:
+            if p.suffix.lower() not in SUPPORTED_INPUT_SUFFIXES or str(p) in have:
                 continue
             self.addItem(str(p))
             added += 1
@@ -311,12 +342,6 @@ class DropList(QListWidget):
 
 
 class DropZone(QFrame):
-    """The card around the file list, so a drop lands anywhere inside it.
-
-    The list is hidden while it is empty - which is exactly when a drop is most
-    likely - so the card has to be the target, not the list.
-    """
-
     def __init__(self, list_widget: DropList, parent=None):
         super().__init__(parent)
         self.setObjectName("dropzone")
@@ -333,53 +358,53 @@ class DropZone(QFrame):
         self.list.dropEvent(event)
 
 
-class LinkLabel(QLabel):
-    """A label that opens a page when clicked, and looks like it would."""
-
-    clicked = Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setCursor(Qt.PointingHandCursor)
-        # A plain QLabel does not track the mouse, and a :hover rule on a
-        # widget that does not is a rule Qt never gets to apply.
-        self.setAttribute(Qt.WA_Hover, True)
-
-    def mouseReleaseEvent(self, event):
-        inside = self.rect().contains(event.position().toPoint())
-        if event.button() == Qt.LeftButton and inside:
-            self.clicked.emit()
-        super().mouseReleaseEvent(event)
-
-
 class ReleaseCheck(QThread):
-    """Asks GitHub whether a newer Qalam exists, off the UI thread.
-
-    Emits the newer version number, or "" when there is none or the question
-    could not be answered. Either way the window is already usable; the stamp
-    this feeds is a footnote, not a gate.
-    """
-
-    answer = Signal(str)
-
-    # Shorter than the library default, and deliberately so: closeEvent waits
-    # for this thread, so this number is the worst case a quit can be held up
-    # by a GitHub that is reachable enough to accept a connection and not
-    # reachable enough to answer. On a good link the answer lands in well under
-    # a second and nobody ever sees the wait.
+    answer = Signal(object)  # ReleaseInfo | None
     timeout = 5
 
     def run(self):
-        self.answer.emit(newer_than_mine(self.timeout))
+        info = fetch_latest_release(self.timeout)
+        if info and is_newer(info.version, __version__):
+            self.answer.emit(info)
+        else:
+            self.answer.emit(None)
+
+
+class UpdateInstaller(QThread):
+    progress = Signal(float, str)
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, release: ReleaseInfo, parent=None):
+        super().__init__(parent)
+        self.release = release
+
+    def run(self):
+        try:
+            ver = install_update(self.release, progress=self.progress.emit)
+            self.done.emit(ver)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+
+
+class ModelDownloader(QThread):
+    progress = Signal(float, str)
+    done = Signal(str)
+    failed = Signal(str)
+
+    def run(self):
+        try:
+            dest = ketab_engine.ensure_models(progress=self.progress.emit)
+            self.done.emit(str(dest))
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
 
 
 class Converter(QThread):
-    """Runs the pipeline off the UI thread, one file at a time, in order."""
-
     progress = Signal(float, str)
-    item_done = Signal(object)       # ConvertResult
-    item_failed = Signal(str, str)   # filename, message
-    all_done = Signal(int, int)      # ok, failed
+    item_done = Signal(object)
+    item_failed = Signal(str, str)
+    all_done = Signal(int, int)
 
     def __init__(self, jobs, settings, parent=None):
         super().__init__(parent)
@@ -397,12 +422,11 @@ class Converter(QThread):
                     font_name=self.settings["font"],
                     max_pages=self.settings["max_pages"],
                     keep_notes=self.settings["keep_notes"],
-                    want_preview=self.settings["preview"],
-                    output_format=self.settings["output_format"],
-                    progress=lambda f, m, p=path:
-                        self.progress.emit(f, f"{p.name} — {m}"),
+                    output_format=self.settings["formats"],
+                    ocr_engine=self.settings["ocr_engine"],
+                    progress=lambda f, m, p=path: self.progress.emit(f, f"{p.name} — {m}"),
                 )
-            except Exception as exc:                       # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 failed += 1
                 self.item_failed.emit(path.name, str(exc))
                 traceback.print_exc()
@@ -412,39 +436,167 @@ class Converter(QThread):
         self.all_done.emit(ok, failed)
 
 
+class StorageDialog(QDialog):
+    """Observable storage, OCR model cache, log viewer, and Trash-safe cleanup."""
+
+    def __init__(self, parent: "MainWindow"):
+        super().__init__(parent)
+        self.owner = parent
+        self.downloader: ModelDownloader | None = None
+        self.setWindowTitle(parent.t("dlg_title"))
+        self.resize(620, 520)
+
+        col = QVBoxLayout(self)
+        col.setContentsMargins(18, 16, 18, 16)
+        col.setSpacing(10)
+
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        col.addWidget(self.summary)
+
+        self.legacy = QLabel()
+        self.legacy.setObjectName("hint")
+        col.addWidget(self.legacy)
+
+        self.models_box = QPlainTextEdit()
+        self.models_box.setReadOnly(True)
+        self.models_box.setMaximumHeight(145)
+        col.addWidget(self.models_box)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setVisible(False)
+        col.addWidget(self.bar)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setPlaceholderText("(log is empty)")
+        col.addWidget(self.log_view, 1)
+
+        row1 = QHBoxLayout()
+        self.dl_btn = QPushButton(parent.t("dlg_dl"))
+        self.dl_btn.setObjectName("primary")
+        self.dl_btn.clicked.connect(self.download_models)
+        self.open_btn = QPushButton(parent.t("dlg_open"))
+        self.open_btn.clicked.connect(self.open_folder)
+        self.refresh_btn = QPushButton(parent.t("dlg_log"))
+        self.refresh_btn.clicked.connect(self.refresh)
+        row1.addWidget(self.dl_btn)
+        row1.addWidget(self.open_btn)
+        row1.addWidget(self.refresh_btn)
+        row1.addStretch(1)
+        col.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        self.clear_models_btn = QPushButton(parent.t("dlg_clear_models"))
+        self.clear_models_btn.clicked.connect(self.clear_models)
+        self.uninstall_btn = QPushButton(parent.t("dlg_uninstall"))
+        self.uninstall_btn.setObjectName("danger")
+        self.uninstall_btn.clicked.connect(self.uninstall_data)
+        self.close_btn = QPushButton(parent.t("dlg_close"))
+        self.close_btn.clicked.connect(self.accept)
+        row2.addWidget(self.clear_models_btn)
+        row2.addWidget(self.uninstall_btn)
+        row2.addStretch(1)
+        row2.addWidget(self.close_btn)
+        col.addLayout(row2)
+
+        self.refresh()
+
+    def refresh(self):
+        rep = paths.storage_report()
+        st = ketab_engine.models_status()
+        self.summary.setText(self.owner.t(
+            "dlg_data",
+            path=rep["data_dir"],
+            total=rep["total_human"],
+            models=rep["models_human"],
+            logs=rep["logs_human"],
+            cache=rep["cache_human"],
+        ))
+        n_leg = len(rep["legacy_leftovers"])
+        self.legacy.setText(
+            self.owner.t("dlg_legacy", n=n_leg) if n_leg else self.owner.t("dlg_no_legacy")
+        )
+        lines = []
+        for item in st["files"]:
+            state = self.owner.t("installed") if item["installed"] else self.owner.t("missing")
+            lines.append(f"[{state}]  {item['human']:>8s}  {item['label']} ({item['file']})")
+        self.models_box.setPlainText("\n".join(lines))
+        self.dl_btn.setEnabled(not st["ready"] and self.downloader is None)
+        self.clear_models_btn.setEnabled(st["installed_count"] > 0 and self.downloader is None)
+        self.log_view.setPlainText(paths.tail_log(60))
+
+    def download_models(self):
+        if self.downloader is not None:
+            return
+        self.bar.setVisible(True)
+        self.bar.setValue(0)
+        self.dl_btn.setEnabled(False)
+        self.downloader = ModelDownloader(self)
+        self.downloader.progress.connect(lambda f, m: (self.bar.setValue(int(f * 1000)), self.legacy.setText(m)))
+        self.downloader.done.connect(self._dl_done)
+        self.downloader.failed.connect(self._dl_failed)
+        self.downloader.start()
+
+    def _dl_done(self, _dest: str):
+        self.downloader = None
+        self.bar.setValue(1000)
+        self.refresh()
+
+    def _dl_failed(self, msg: str):
+        self.downloader = None
+        QMessageBox.warning(self, self.owner.t("dlg_title"), msg)
+        self.refresh()
+
+    def open_folder(self):
+        d = paths.app_data_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["open", str(d)], check=False)
+
+    def clear_models(self):
+        ans = QMessageBox.question(self, self.owner.t("dlg_clear_models"), self.owner.t("dlg_confirm_models"))
+        if ans != QMessageBox.Yes:
+            return
+        paths.clear_model_cache()
+        self.refresh()
+
+    def uninstall_data(self):
+        ans = QMessageBox.question(self, self.owner.t("dlg_uninstall"), self.owner.t("dlg_confirm_data"))
+        if ans != QMessageBox.Yes:
+            return
+        moved = paths.clear_app_data(include_legacy=True, include_app=False, dry_run=False)
+        msg = self.owner.t("dlg_removed", n=len(moved)) if moved else self.owner.t("dlg_empty")
+        QMessageBox.information(self, self.owner.t("dlg_uninstall"), msg)
+        self.refresh()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings=None):
         super().__init__()
-        # Injectable so a test can hand in a throwaway store instead of
-        # overwriting the real preferences with its own language toggling.
-        self.settings = settings or QSettings("persian-ebook", "persian-ebook")
-        # English is the default because that is the language the app is
-        # actually navigated in; Persian is one click away in the header.
+        self.settings = settings or paths.JsonSettings()
         self.lang = self.settings.value("language", "en")
         if self.lang not in STRINGS:
             self.lang = "en"
         self.thread: Converter | None = None
         self.check: ReleaseCheck | None = None
-        # The newer release number, when the check found one. Empty means
-        # either "you are current" or "no answer" - see `checked`.
+        self.updater: UpdateInstaller | None = None
+        self.pending_release: ReleaseInfo | None = None
         self.outdated = ""
-        # Whether the check ever came back. Distinct from `outdated`: a blank
-        # `outdated` after an answer means this is the newest release, and a
-        # blank one before it means nobody knows yet. Only the About dialog
-        # cares, and only so it does not claim a currency it never confirmed.
         self.checked = False
         self.choices: list[FontChoice] = []
         self.last_output: Path | None = None
         self._done_count = 0
         self.total = 0
+
         self._build()
         self.apply_theme()
         self.retranslate()
         self.load_fonts()
-        self.resize(760, 700)
-        self.setMinimumWidth(600)
+        self.resize(800, 740)
+        self.setMinimumWidth(640)
 
-    def t(self, key, **kw) -> str:
+    def t(self, key: str, **kw) -> str:
         text = STRINGS[self.lang][key]
         return text.format(**kw) if kw else text
 
@@ -455,10 +607,11 @@ class MainWindow(QMainWindow):
         root.setObjectName("root")
         self.setCentralWidget(root)
         outer = QVBoxLayout(root)
-        outer.setContentsMargins(24, 22, 24, 22)
-        outer.setSpacing(14)
+        outer.setContentsMargins(24, 20, 24, 18)
+        outer.setSpacing(12)
 
         outer.addLayout(self._header())
+        outer.addWidget(self._update_banner())
         outer.addWidget(self._drop_card(), 1)
         outer.addWidget(self._settings_card())
         outer.addWidget(self._footer())
@@ -466,17 +619,16 @@ class MainWindow(QMainWindow):
     def _header(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.setSpacing(12)
-
         col = QVBoxLayout()
         col.setSpacing(3)
         self.tagline = QLabel()
         self.tagline.setObjectName("tagline")
         self.subtitle = QLabel()
         self.subtitle.setObjectName("subtitle")
+        self.subtitle.setWordWrap(True)
         col.addWidget(self.tagline)
         col.addWidget(self.subtitle)
-        row.addLayout(col)
-        row.addStretch(1)
+        row.addLayout(col, 1)
 
         self.lang_fa = QRadioButton("فارسی")
         self.lang_en = QRadioButton("English")
@@ -487,6 +639,25 @@ class MainWindow(QMainWindow):
         row.addWidget(self.lang_en)
         return row
 
+    def _update_banner(self) -> QFrame:
+        self.banner = QFrame()
+        self.banner.setObjectName("banner")
+        self.banner.setVisible(False)
+        row = QHBoxLayout(self.banner)
+        row.setContentsMargins(14, 8, 14, 8)
+        row.setSpacing(10)
+        self.banner_lbl = QLabel()
+        self.banner_lbl.setWordWrap(True)
+        self.banner_install = QPushButton()
+        self.banner_install.setObjectName("primary")
+        self.banner_install.clicked.connect(self.start_update)
+        self.banner_later = QPushButton()
+        self.banner_later.clicked.connect(lambda: self.banner.setVisible(False))
+        row.addWidget(self.banner_lbl, 1)
+        row.addWidget(self.banner_install)
+        row.addWidget(self.banner_later)
+        return self.banner
+
     def _drop_card(self) -> QFrame:
         self.list = DropList()
         self.list.changed.connect(self._refresh)
@@ -494,10 +665,6 @@ class MainWindow(QMainWindow):
         col = QVBoxLayout(card)
         col.setContentsMargins(14, 14, 14, 14)
         col.setSpacing(8)
-
-        # Both occupy the same slot: only ever one of them is visible, and the
-        # visible one gets the whole card, so the empty-state hint is centred
-        # rather than pinned to the top of an otherwise blank box.
         self.drop_hint = QLabel()
         self.drop_hint.setObjectName("hint")
         self.drop_hint.setAlignment(Qt.AlignCenter)
@@ -522,7 +689,7 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("card")
         col = QVBoxLayout(card)
-        col.setContentsMargins(16, 14, 16, 16)
+        col.setContentsMargins(16, 14, 16, 14)
         col.setSpacing(10)
 
         self.settings_title = QLabel()
@@ -532,73 +699,86 @@ class MainWindow(QMainWindow):
         self.settings_title.setFont(f)
         col.addWidget(self.settings_title)
 
-        self.title_edit = QLineEdit()
+        # Output formats (2x3 grid so labels never clip in EN or FA)
+        saved_fmts = self.settings.value("output_formats", ["epub", "docx", "md"])
+        if isinstance(saved_fmts, str):
+            saved_fmts = [saved_fmts]
+        saved_set = set(saved_fmts)
+        self.fmt_checks: dict[str, QCheckBox] = {}
+        fmt_grid = QGridLayout()
+        fmt_grid.setHorizontalSpacing(18)
+        fmt_grid.setVerticalSpacing(6)
+        for idx, key in enumerate(("epub", "docx", "md", "html", "pdf", "mobi")):
+            cb = QCheckBox()
+            cb.setChecked(key in saved_set)
+            cb.toggled.connect(self._save_formats)
+            self.fmt_checks[key] = cb
+            fmt_grid.addWidget(cb, idx // 3, idx % 3)
+        fmt_grid.setColumnStretch(3, 1)
+        self.formats_lbl = QLabel()
+        fmt_wrap = QHBoxLayout()
+        fmt_wrap.setSpacing(10)
+        self.formats_lbl.setMinimumWidth(92)
+        self.formats_lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        fmt_wrap.addWidget(self.formats_lbl, 0, Qt.AlignTop)
+        fmt_wrap.addLayout(fmt_grid, 1)
+        col.addLayout(fmt_wrap)
+
+        # OCR engine selector
+        self.engine_combo = QComboBox()
+        self.engine_combo.addItem("", "auto")
+        self.engine_combo.addItem("", "ketab")
+        self.engine_combo.addItem("", "none")
+        saved_eng = self.settings.value("ocr_engine", "auto")
+        self.engine_combo.setCurrentIndex(max(0, self.engine_combo.findData(saved_eng)))
+        self.engine_combo.currentIndexChanged.connect(
+            lambda: self.settings.setValue("ocr_engine", self.engine_combo.currentData())
+        )
+        self.engine_lbl = QLabel()
+        col.addLayout(self._field(self.engine_lbl, self.engine_combo))
+
+        # Title + Author side-by-side
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(12)
         self.title_lbl = QLabel()
-        col.addLayout(self._field(self.title_lbl, self.title_edit))
-
-        self.author_edit = QLineEdit()
+        self.title_edit = QLineEdit()
         self.author_lbl = QLabel()
-        col.addLayout(self._field(self.author_lbl, self.author_edit))
+        self.author_edit = QLineEdit()
+        meta_row.addWidget(self.title_lbl)
+        meta_row.addWidget(self.title_edit, 1)
+        meta_row.addWidget(self.author_lbl)
+        meta_row.addWidget(self.author_edit, 1)
+        col.addLayout(meta_row)
 
-        self.format_combo = QComboBox()
-        self.format_combo.addItem("EPUB", "epub")
-        self.format_combo.addItem("MOBI (KF8)", "mobi")
-        self.format_combo.addItem("EPUB + MOBI", "both")
-        saved_format = self.settings.value("output_format", "epub")
-        fmt_index = self.format_combo.findData(saved_format)
-        self.format_combo.setCurrentIndex(max(0, fmt_index))
-        self.format_combo.currentIndexChanged.connect(
-            lambda: self.settings.setValue(
-                "output_format", self.format_combo.currentData()))
-        self.format_lbl = QLabel()
-        col.addLayout(self._field(self.format_lbl, self.format_combo))
-
-        self.format_note = QLabel()
-        self.format_note.setObjectName("hint")
-        self.format_note.setWordWrap(True)
-        col.addWidget(self.format_note)
-
+        # Font + Pages + Notes
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(12)
+        self.font_lbl = QLabel()
+        self.font_combo = QComboBox()
+        self.font_combo.setMinimumWidth(200)
+        self.font_combo.currentIndexChanged.connect(self._font_changed)
+        self.pages_lbl = QLabel()
         self.pages = QSpinBox()
         self.pages.setRange(0, 5000)
-        self.pages.setValue(0)
-        self.pages.setMinimumWidth(150)
-        # The step buttons render as a stray empty box next to the "whole book"
-        # text; the number is typed, not clicked.
         self.pages.setButtonSymbols(QSpinBox.NoButtons)
-        self.pages_lbl = QLabel()
-        row = QHBoxLayout()
-        row.addWidget(self.pages_lbl)
-        row.addWidget(self.pages)
-        row.addStretch(1)
-        col.addLayout(row)
-
-        self.font_combo = QComboBox()
-        self.font_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        self.font_combo.setMinimumWidth(280)
-        self.font_combo.currentIndexChanged.connect(self._font_changed)
-        self.font_lbl = QLabel()
-        col.addLayout(self._field(self.font_lbl, self.font_combo))
+        self.pages.setMinimumWidth(110)
+        self.notes = QCheckBox()
+        self.notes.setChecked(True)
+        opt_row.addWidget(self.font_lbl)
+        opt_row.addWidget(self.font_combo, 1)
+        opt_row.addWidget(self.pages_lbl)
+        opt_row.addWidget(self.pages)
+        opt_row.addWidget(self.notes)
+        col.addLayout(opt_row)
 
         self.font_note = QLabel()
         self.font_note.setObjectName("hint")
-        self.font_note.setWordWrap(True)
         col.addWidget(self.font_note)
-
-        checks = QHBoxLayout()
-        checks.setSpacing(18)
-        self.notes = QCheckBox()
-        self.notes.setChecked(True)
-        self.preview = QCheckBox()
-        self.preview.setChecked(True)
-        checks.addWidget(self.notes)
-        checks.addWidget(self.preview)
-        checks.addStretch(1)
-        col.addLayout(checks)
         return card
 
     @staticmethod
     def _field(label: QLabel, widget: QWidget) -> QHBoxLayout:
-        label.setMinimumWidth(96)
+        label.setMinimumWidth(92)
         label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         row = QHBoxLayout()
         row.setSpacing(10)
@@ -606,16 +786,25 @@ class MainWindow(QMainWindow):
         row.addWidget(widget, 1)
         return row
 
+    @staticmethod
+    def _field_layout(label: QLabel, inner_layout: QHBoxLayout) -> QHBoxLayout:
+        label.setMinimumWidth(92)
+        label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addWidget(label)
+        row.addLayout(inner_layout, 1)
+        return row
+
     def _footer(self) -> QWidget:
         box = QWidget()
         col = QVBoxLayout(box)
         col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(10)
+        col.setSpacing(8)
 
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar.setTextVisible(False)
-        self.bar.setValue(0)
         self.bar.setVisible(False)
         col.addWidget(self.bar)
 
@@ -628,26 +817,39 @@ class MainWindow(QMainWindow):
         self.reveal_btn = QPushButton()
         self.reveal_btn.setEnabled(False)
         self.reveal_btn.clicked.connect(self.reveal_output)
+        self.storage_btn = QPushButton()
+        self.storage_btn.clicked.connect(self.show_storage)
         self.about_btn = QPushButton()
-        self.about_btn.setObjectName("ghost")
         self.about_btn.clicked.connect(self.show_about)
         row.addWidget(self.go)
         row.addWidget(self.reveal_btn)
         row.addStretch(1)
+        row.addWidget(self.storage_btn)
         row.addWidget(self.about_btn)
-        self.version = LinkLabel()
+        self.version = QLabel()
         self.version.setObjectName("version")
-        self.version.clicked.connect(self.open_releases)
         row.addWidget(self.version)
         col.addLayout(row)
 
+        bottom = QHBoxLayout()
         self.status = QLabel()
         self.status.setObjectName("status")
         self.status.setWordWrap(True)
-        col.addWidget(self.status)
+        self.credit = QLabel()
+        self.credit.setObjectName("credit")
+        bottom.addWidget(self.status, 1)
+        bottom.addWidget(self.credit)
+        col.addLayout(bottom)
         return box
 
-    # --- language and theme ----------------------------------------------
+    # --- settings / theme / i18n -----------------------------------------
+
+    def selected_formats(self) -> list[str]:
+        return [k for k, cb in self.fmt_checks.items() if cb.isChecked()]
+
+    def _save_formats(self):
+        self.settings.setValue("output_formats", self.selected_formats())
+        self._refresh()
 
     def set_language(self, lang: str):
         if lang == self.lang or lang not in STRINGS:
@@ -659,8 +861,8 @@ class MainWindow(QMainWindow):
     def retranslate(self):
         rtl = self.lang == "fa"
         QApplication.instance().setLayoutDirection(
-            Qt.RightToLeft if rtl else Qt.LeftToRight)
-
+            Qt.RightToLeft if rtl else Qt.LeftToRight
+        )
         (self.lang_fa if rtl else self.lang_en).setChecked(True)
         self.setWindowTitle(self.t("window"))
         self.tagline.setText(self.t("tagline"))
@@ -669,26 +871,31 @@ class MainWindow(QMainWindow):
         self.remove_btn.setText(self.t("remove"))
         self.clear_btn.setText(self.t("clear"))
         self.settings_title.setText(self.t("settings"))
+        self.formats_lbl.setText(self.t("formats_l"))
+        for key, cb in self.fmt_checks.items():
+            cb.setText(self.t(f"fmt_{key}"))
+        self.engine_lbl.setText(self.t("engine_l"))
+        self.engine_combo.setItemText(0, self.t("eng_auto"))
+        self.engine_combo.setItemText(1, self.t("eng_ketab"))
+        self.engine_combo.setItemText(2, self.t("eng_none"))
         self.title_lbl.setText(self.t("title_l"))
         self.title_edit.setPlaceholderText(self.t("title_ph"))
         self.author_lbl.setText(self.t("author_l"))
         self.author_edit.setPlaceholderText(self.t("author_ph"))
-        self.format_lbl.setText(self.t("format_l"))
-        self.format_combo.setItemText(0, self.t("format_epub"))
-        self.format_combo.setItemText(1, self.t("format_mobi"))
-        self.format_combo.setItemText(2, self.t("format_both"))
-        self.format_note.setText(self.t("format_note"))
         self.pages_lbl.setText(self.t("pages_l"))
         self.pages.setSpecialValueText(self.t("pages_all"))
-        self.pages.setToolTip(self.t("pages_all"))
         self.notes.setText(self.t("notes"))
-        self.preview.setText(self.t("preview"))
         self.font_lbl.setText(self.t("font_l"))
-        self.font_combo.setItemText(0, self.t("font_auto"))
-        self.go.setText(self.t("convert"))
+        if self.font_combo.count():
+            self.font_combo.setItemText(0, self.t("font_auto"))
         self.reveal_btn.setText(self.t("reveal"))
+        self.storage_btn.setText(self.t("storage"))
         self.about_btn.setText(self.t("about"))
-        self.version.setToolTip(self.t("version_tip"))
+        self.credit.setText(self.t("credit"))
+        self.banner_install.setText(self.t("upd_install"))
+        self.banner_later.setText(self.t("upd_later"))
+        if self.pending_release:
+            self.banner_lbl.setText(self.t("upd_banner", v=self.pending_release.version))
         self._paint_version()
         if not self.status.text() or self._is_default_status():
             self.status.setText(self.t("ready"))
@@ -698,63 +905,78 @@ class MainWindow(QMainWindow):
     def _is_default_status(self) -> bool:
         return any(self.status.text() == STRINGS[l]["ready"] for l in STRINGS)
 
-    # --- is this copy out of date? ---------------------------------------
+    def _dark(self) -> bool:
+        return QApplication.instance().palette().color(QPalette.Window).lightness() < 128
+
+    def apply_theme(self):
+        self.setStyleSheet(QSS.format(**THEMES["dark" if self._dark() else "light"]))
+
+    # --- self-updater (fail-closed in-app) -------------------------------
 
     def check_for_updates(self):
-        """Ask GitHub once, in the background, after the window is up.
-
-        Called from main() rather than from __init__, so a test that builds a
-        window never touches the network, and so the question is asked while
-        the user is already looking at a working app.
-        """
         if self.check is not None:
             return
         self.check = ReleaseCheck(self)
         self.check.answer.connect(self._on_release_answer)
         self.check.start()
 
-    def _on_release_answer(self, newer: str):
-        self.outdated = newer
+    def _on_release_answer(self, info: ReleaseInfo | None):
         self.checked = True
+        self.pending_release = info
+        self.outdated = info.version if info else ""
         self._paint_version()
+        if info:
+            self.banner_lbl.setText(self.t("upd_banner", v=info.version))
+            self.banner.setVisible(True)
 
     def _paint_version(self):
-        if self.outdated:
-            self.version.setText(self.t("version_out", v="v" + self.outdated))
-        else:
-            self.version.setText("v" + __version__)
+        self.version.setText(f"v{self.outdated} new" if self.outdated else f"v{__version__}")
         self.version.setProperty("out", "true" if self.outdated else "false")
-        # Qt only re-reads a stylesheet when it is told the property changed,
-        # and a property selector matches nothing until it does.
         self.version.style().unpolish(self.version)
         self.version.style().polish(self.version)
 
-    def open_releases(self):
-        QDesktopServices.openUrl(QUrl(RELEASES))
+    def start_update(self):
+        if not self.pending_release or self.updater is not None:
+            return
+        if not can_self_replace():
+            QMessageBox.information(self, self.t("about"), self.t("upd_source"))
+            return
+        self.banner_install.setEnabled(False)
+        self.bar.setVisible(True)
+        self.bar.setValue(0)
+        self.status.setText(self.t("upd_working", v=self.pending_release.version))
+        self.updater = UpdateInstaller(self.pending_release, self)
+        self.updater.progress.connect(lambda f, m: (self.bar.setValue(int(f * 1000)), self.status.setText(m)))
+        self.updater.done.connect(self._on_update_done)
+        self.updater.failed.connect(self._on_update_failed)
+        self.updater.start()
 
-    def apply_theme(self):
-        dark = self.palette().color(QPalette.Window).lightness() < 128
-        self.setStyleSheet(QSS.format(**THEMES["dark" if dark else "light"]))
+    def _on_update_done(self, version: str):
+        self.updater = None
+        self.status.setText(self.t("upd_done", v=version))
+        QTimer.singleShot(300, QApplication.instance().quit)
+
+    def _on_update_failed(self, msg: str):
+        self.updater = None
+        self.banner_install.setEnabled(True)
+        self.bar.setVisible(False)
+        self.status.setText(self.t("upd_fail", msg=msg))
+        QMessageBox.warning(self, self.t("about"), self.t("upd_fail", msg=msg))
 
     # --- fonts -----------------------------------------------------------
 
     def load_fonts(self):
-        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             self.choices = discover()
-        except Exception:                                  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             self.choices = []
-        finally:
-            QApplication.restoreOverrideCursor()
-
-        previous = self.settings.value("font", "")
+        prev = self.settings.value("font", "")
         self.font_combo.blockSignals(True)
         self.font_combo.clear()
         self.font_combo.addItem(self.t("font_auto"), "")
         for c in self.choices:
             self.font_combo.addItem(c.label, c.family)
-        index = self.font_combo.findData(previous)
-        self.font_combo.setCurrentIndex(max(0, index))
+        self.font_combo.setCurrentIndex(max(0, self.font_combo.findData(prev)))
         self.font_combo.blockSignals(False)
         self._font_changed()
 
@@ -764,29 +986,16 @@ class MainWindow(QMainWindow):
         if not self.choices:
             self.font_note.setText(self.t("font_none"))
             return
-        choice = next((c for c in self.choices if c.family == name), None)
-        if choice is None:
-            choice = self.choices[0]
-            head = self.t("font_pick", name=choice.family)
-        else:
-            head = self.t("font_selected", name=choice.family)
-        share = self.t("font_free" if choice.redistributable else "font_paid")
-        # One sentence per line: run together they read as a single wall of
-        # qualifiers, which is how this note started out.
-        self.font_note.setText("\n".join([
-            head,
-            self.t("font_count", n=len(self.choices)),
-            self.t("font_support", ok=choice.persian_probe,
-                   total=len(PERSIAN_PROBE)),
-            share,
-        ]))
+        choice = next((c for c in self.choices if c.family == name), self.choices[0])
+        self.font_note.setText(
+            self.t("font_pick", name=choice.family, ok=choice.persian_probe, total=len(PERSIAN_PROBE))
+        )
 
-    # --- list ------------------------------------------------------------
+    # --- file list -------------------------------------------------------
 
     def browse(self):
         start = self.settings.value("last_dir", str(Path.home()))
-        names, _ = QFileDialog.getOpenFileNames(
-            self, self.t("add"), start, PDF_FILTER_KEY)
+        names, _ = QFileDialog.getOpenFileNames(self, self.t("add"), start, INPUT_FILTER)
         if names:
             self.settings.setValue("last_dir", str(Path(names[0]).parent))
             if self.list.add_paths(Path(n) for n in names):
@@ -804,25 +1013,25 @@ class MainWindow(QMainWindow):
     def _refresh(self):
         busy = self.thread is not None
         count = self.list.count()
+        has_fmt = bool(self.selected_formats())
         self.drop_hint.setText(f"{self.t('drop')}\n{self.t('drop_sub')}")
         self.drop_hint.setVisible(count == 0)
         self.list.setVisible(count > 0)
-        self.go.setEnabled(not busy and count > 0)
-        self.go.setText(self.t("convert") if count < 2
-                        else self.t("convert_n", n=count))
+        self.go.setEnabled(not busy and count > 0 and has_fmt)
+        self.go.setText(self.t("convert") if count < 2 else self.t("convert_n", n=count))
         self.add_btn.setEnabled(not busy)
         self.remove_btn.setEnabled(not busy and count > 0)
         self.clear_btn.setEnabled(not busy and count > 0)
+        if not has_fmt and not busy:
+            self.status.setText(self.t("fmt_none"))
 
     # --- conversion ------------------------------------------------------
 
     def start(self):
         jobs = self.list.paths()
-        if not jobs:
+        fmts = self.selected_formats()
+        if not jobs or not fmts:
             return
-        # A title and author describe one book. Applying them to a batch would
-        # mislabel every file but the first, so they are only passed through
-        # when there is exactly one.
         single = len(jobs) == 1
         settings = {
             "title": self.title_edit.text().strip() if single else "",
@@ -830,8 +1039,8 @@ class MainWindow(QMainWindow):
             "font": self.font_combo.currentData() or "",
             "max_pages": self.pages.value() or None,
             "keep_notes": self.notes.isChecked(),
-            "preview": self.preview.isChecked(),
-            "output_format": self.format_combo.currentData() or "epub",
+            "formats": fmts,
+            "ocr_engine": self.engine_combo.currentData() or "auto",
         }
         self.last_output = None
         self._done_count = 0
@@ -849,7 +1058,7 @@ class MainWindow(QMainWindow):
         self._refresh()
         self.thread.start()
 
-    def _on_progress(self, frac, msg):
+    def _on_progress(self, frac: float, msg: str):
         overall = (self._done_count + frac) / max(1, self.total)
         self.bar.setValue(int(overall * 1000))
         self.status.setText(msg)
@@ -858,80 +1067,64 @@ class MainWindow(QMainWindow):
         self._done_count += 1
         self.last_output = result.primary_path
         self.reveal_btn.setEnabled(self.last_output is not None)
-        output_name = self.last_output.name if self.last_output else result.source.name
-        line = self.t("result", name=output_name,
-                      pages=result.pages_read, blocks=result.blocks,
-                      heads=result.headings, font=result.font or "—")
-        self.status.setText(line + ("" if not result.warnings
-                                    else "  ·  " + "; ".join(result.warnings)))
+        names = ", ".join(p.name for p in result.output_paths) or result.source.name
+        self.status.setText(self.t(
+            "result",
+            name=names,
+            pages=result.pages_read,
+            heads=result.headings,
+            blocks=result.blocks,
+            engine=result.engine_used,
+        ))
 
-    def _version_note(self) -> str:
-        """What the About dialog says about this copy's age.
-
-        Three genuinely different states, and the wording has to keep them
-        apart: a newer release exists, this is the newest one, or nobody has
-        asked yet. The last is not the middle one - a dialog that said "the
-        latest release" on a window that never checked would be inventing
-        something it does not know.
-        """
-        mine = "v" + __version__
-        if self.outdated:
-            return self.t("update_line", out="v" + self.outdated, mine=mine)
-        if self.checked:
-            return self.t("update_current", mine=mine)
-        return self.t("update_unknown", mine=mine)
-
-    def show_about(self):
-        note = self._version_note()
-
-        box = QMessageBox(self)
-        box.setWindowTitle(self.t("about"))
-        box.setTextFormat(Qt.RichText)
-        box.setText(self.t("about_body", v=__version__))
-        box.setInformativeText(note)
-        box.setIconPixmap(icon_pixmap(96))
-        box.addButton(QMessageBox.Close)
-        # The only thing this dialog can do besides close is take you to the
-        # download, and it only offers that when there is something to download.
-        get = None
-        if self.outdated:
-            get = box.addButton(self.t("get", v="v" + self.outdated),
-                                QMessageBox.ActionRole)
-        box.exec()
-        # Escape and the window control both leave clickedButton() as the Close
-        # button, so this asks for the Get button by name rather than the absence
-        # of Close.
-        if get is not None and box.clickedButton() is get:
-            self.open_releases()
-
-    def _on_fail(self, name, message):
+    def _on_fail(self, name: str, message: str):
         self._done_count += 1
         self.status.setText(self.t("failed_item", name=name, message=message))
 
-    def _on_all_done(self, ok, failed):
+    def _on_all_done(self, ok: int, failed: int):
         self._done_count = 0
         self.bar.setValue(1000)
-        self.status.setText(self.t("all_ok", n=ok) if not failed
-                            else self.t("all_part", ok=ok, failed=failed))
+        self.status.setText(
+            self.t("all_ok", n=ok) if not failed else self.t("all_part", ok=ok, failed=failed)
+        )
         if failed:
             self.status.setStyleSheet(
-                f"color: {THEMES['dark' if self._dark() else 'light']['bad']};")
+                f"color: {THEMES['dark' if self._dark() else 'light']['bad']};"
+            )
 
     def _on_thread_finished(self):
-        # Releasing the QThread here would delete it while it is still emitting
-        # `finished`, which silently drops every later slot on that signal -
-        # including any quit() a caller hooked up. Hand the release to the next
-        # event-loop turn, once the emission is over.
         QTimer.singleShot(0, self._release_thread)
 
     def _release_thread(self):
         self.thread = None
         self._refresh()
 
-    def _dark(self) -> bool:
-        return self.palette().color(QPalette.Window).lightness() < 128
+    # --- dialogs ---------------------------------------------------------
 
-    # --- output ----------------------------------------------------------
+    def show_storage(self):
+        StorageDialog(self).exec()
+
+    def _version_note(self) -> str:
+        if self.outdated:
+            return self.t("upd_banner", v=self.outdated)
+        if self.checked:
+            return self.t("upd_current", mine=__version__)
+        return self.t("upd_unknown", mine=__version__)
+
+    def show_about(self):
+        box = QMessageBox(self)
+        box.setWindowTitle(self.t("about"))
+        box.setTextFormat(Qt.RichText)
+        box.setText(self.t("about_body", v=__version__))
+        box.setInformativeText(self._version_note())
+        box.setIconPixmap(icon_pixmap(88))
+        box.addButton(QMessageBox.Close)
+        upd_btn = None
+        if self.pending_release:
+            upd_btn = box.addButton(self.t("upd_install"), QMessageBox.ActionRole)
+        box.exec()
+        if upd_btn is not None and box.clickedButton() is upd_btn:
+            self.start_update()
 
     def reveal_output(self):
         if self.last_output:
@@ -939,39 +1132,28 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self.thread is not None and self.thread.isRunning():
-            answer = QMessageBox.question(
-                self, self.t("close_q"), self.t("close_body"))
-            if answer != QMessageBox.Yes:
+            ans = QMessageBox.question(self, self.t("close_q"), self.t("close_body"))
+            if ans != QMessageBox.Yes:
                 event.ignore()
                 return
             self.thread.wait(2000)
-        # A QThread destroyed while it is still running aborts the process, so a
-        # quit landing during the release check has to outlast it. It is a
-        # child of this window and a second of slack past its own timeout is
-        # more than the question can possibly take.
         if self.check is not None and self.check.isRunning():
             self.check.wait((ReleaseCheck.timeout + 1) * 1000)
+        if self.updater is not None and self.updater.isRunning():
+            self.updater.wait(2000)
         event.accept()
 
 
 def register_bundled_fonts() -> list[str]:
-    """Expose the shipped faces to Qt. Returns the family names it added.
-
-    The font in `data/fonts` is what makes the window legible on a machine that
-    has no Persian font installed at all - which is the machine this app is
-    meant to be downloaded onto. Qt only sees a font file once it is added to
-    its database, so the EPUB embedding and the UI need separate registration
-    even though they read the same directory.
-    """
     added: list[str] = []
     if not BUNDLED_DIR.is_dir():
         return added
     for path in sorted(BUNDLED_DIR.iterdir()):
         if path.suffix.lower() not in (".ttf", ".otf"):
             continue
-        font_id = QFontDatabase.addApplicationFont(str(path))
-        if font_id >= 0:
-            added += QFontDatabase.applicationFontFamilies(font_id)
+        fid = QFontDatabase.addApplicationFont(str(path))
+        if fid >= 0:
+            added += QFontDatabase.applicationFontFamilies(fid)
     return added
 
 
@@ -979,21 +1161,13 @@ def icon_pixmap(size: int) -> QPixmap:
     if ICON_PNG.exists():
         pm = QPixmap(str(ICON_PNG))
         if not pm.isNull():
-            return pm.scaled(size, size, Qt.KeepAspectRatio,
-                             Qt.SmoothTransformation)
+            return pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
     return QPixmap()
 
 
 def splash_pixmap(theme: str) -> QPixmap:
-    """The launch card: name, what it does, and whose work it is.
-
-    Both scripts are on it at once rather than following the saved language.
-    The splash is painted before the window exists, so it has no way to know
-    which language was chosen, and showing one of them at random would be
-    wrong half the time.
-    """
     tok = THEMES[theme]
-    w, h = 560, 340
+    w, h = 580, 340
     pm = QPixmap(w, h)
     pm.fill(Qt.transparent)
 
@@ -1002,36 +1176,38 @@ def splash_pixmap(theme: str) -> QPixmap:
     p.setRenderHint(QPainter.SmoothPixmapTransform, True)
     p.setRenderHint(QPainter.TextAntialiasing, True)
 
-    card = QRectF(6, 6, w - 12, h - 12)
     p.setPen(QPen(QColor(tok["border"]), 1.0))
     p.setBrush(QColor(tok["card"]))
-    p.drawRoundedRect(card, 22, 22)
+    p.drawRoundedRect(QRectF(6, 6, w - 12, h - 12), 24, 24)
 
-    art = icon_pixmap(150)
+    art = icon_pixmap(136)
     if not art.isNull():
-        p.drawPixmap(int((w - art.width()) / 2), 34, art)
+        p.drawPixmap(int((w - art.width()) / 2), 30, art)
 
     family = QApplication.instance().font().family()
     p.setPen(QColor(tok["text"]))
-    p.setFont(QFont(family, 30, QFont.DemiBold))
-    p.drawText(QRectF(0, 196, w, 44), int(Qt.AlignCenter), APP_NAME)
-    p.setFont(QFont(family, 17))
-    p.drawText(QRectF(0, 240, w, 28), int(Qt.AlignCenter), "قلم")
+    p.setFont(QFont(family, 24, QFont.Bold))
+    p.drawText(QRectF(0, 178, w, 38), int(Qt.AlignCenter), APP_DISPLAY_NAME)
+    p.setFont(QFont(family, 16))
+    p.drawText(QRectF(0, 220, w, 28), int(Qt.AlignCenter), APP_DISPLAY_NAME_FA)
 
     p.setPen(QColor(tok["muted"]))
-    p.setFont(QFont(family, 13))
-    p.drawText(QRectF(0, 274, w, 22), int(Qt.AlignCenter),
-               "Persian PDF → EPUB / MOBI")
     p.setFont(QFont(family, 12))
-    p.drawText(QRectF(0, 298, w, 20), int(Qt.AlignCenter),
-               STRINGS["en"]["credit"] + "  ·  " + STRINGS["fa"]["credit"])
+    p.drawText(
+        QRectF(0, 258, w, 22),
+        int(Qt.AlignCenter),
+        "RTL EPUB · Word (.docx) · Markdown · HTML · Searchable PDF",
+    )
+    p.drawText(
+        QRectF(0, 288, w, 20),
+        int(Qt.AlignCenter),
+        f"{STRINGS['en']['credit']}  ·  {STRINGS['fa']['credit']}",
+    )
     p.end()
     return pm
 
 
 class Splash(QSplashScreen):
-    """A splash you can get rid of by clicking it."""
-
     def mousePressEvent(self, event):
         self.hide()
         event.accept()
@@ -1039,30 +1215,20 @@ class Splash(QSplashScreen):
 
 def main(argv=None) -> int:
     app = QApplication(argv if argv is not None else sys.argv)
-    app.setApplicationName("qalam")
-    app.setApplicationDisplayName(APP_NAME)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_DISPLAY_NAME)
     app.setApplicationVersion(__version__)
     if ICON_PNG.exists():
         app.setWindowIcon(QIcon(str(ICON_PNG)))
 
     bundled = register_bundled_fonts()
-
-    # Without a face that carries the Persian glyphs the window renders whole
-    # rows of tofu, so this is a correctness step, not a cosmetic one. IRANSans
-    # leads because his machine has it, but the bundled family is now
-    # guaranteed present, so the list no longer ends in tofu on a clean install.
-    for family in ("IRANSans", *bundled, "Vazirmatn", "Sahel", "Shabnam",
-                   "Tahoma"):
+    for family in (*bundled, "Vazirmatn", "IRANSans", "Sahel", "Shabnam", "Tahoma"):
         f = QFont(family, 13)
         if f.exactMatch() or family == "Tahoma":
             app.setFont(f)
             break
 
-    # The window is not cheap to build - it walks the font book to find every
-    # family that can set Persian - so the splash goes up first and stays for
-    # at least SPLASH_MIN, whichever is longer.
-    theme = "dark" if app.palette().color(QPalette.Window).lightness() < 128 \
-        else "light"
+    theme = "dark" if app.palette().color(QPalette.Window).lightness() < 128 else "light"
     splash = Splash(splash_pixmap(theme))
     splash.show()
     app.processEvents()

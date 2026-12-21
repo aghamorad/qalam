@@ -1,0 +1,33 @@
+# Qalam — Persian OCR & Converter (`HANDOFF.md`)
+
+**Updated:** 2026-12-21  
+**Version:** `0.3.0` (`aghamorad/qalam`, `main`)
+
+## Objective
+Upgrade Qalam from v0.2.0 (Tesseract-only fallback, EPUB/MOBI only, scattered `QSettings`, link-only updater) into **Qalam — Persian OCR & Converter v0.3.0** (`قلم — نویسه‌خوان و تبدیل‌گر فارسی`) backed by **`ketab-ocr` v1.8.1** (Apache-2.0 ONNX), multi-format RTL exporters (EPUB 3, Word `.docx`, Markdown `.md`, HTML, Searchable PDF, optional MOBI), single-root observability, Trash-safe uninstallation, and fail-closed 1-click in-app self-updating.
+
+## Research Findings
+- **Dorna** (`PartAI/Dorna2-Llama3.1-8B-Instruct`) and **Ibn Sina** (`ibnsina-llm/ibnsina-1.5b`, `3b`) are **text-only Persian LLMs**, not OCR engines — they cannot read page images directly.
+- **`ketab-ocr` 1.8.1** (`iw4p/ketab-ocr`, Apache-2.0, ~223 MB total ONNX) is the strongest lightweight open-source Persian printed-book OCR + layout engine: `0.10%` Arshasb, `0.67%` scanned books, `5.76%` whole-page error (vs Tesseract `11.39%`), Docling Heron RT-DETRv2 layout detector, couplet pairing, table grid detector, English line fallback, CPU-fast via ONNX Runtime with zero PyTorch.
+- **`Bina 0.4 Microscopy`** (`Reza2kn/Bina-0.4-Microscopy`, 9.55M ONNX, CC-BY-NC-4.0) is stronger on handwriting/forms/newspapers, weaker on printed books (`1.88%` vs `0.67%`); left out of default bundle due to non-commercial license.
+
+## Verified Changes
+- `persian_ebook/__init__.py`: v0.3.0, new display names (`Qalam — Persian OCR & Converter` / `قلم — نویسه‌خوان و تبدیل‌گر فارسی`).
+- `persian_ebook/paths.py`: single runtime root (`~/Library/Application Support/Qalam/`), `JsonSettings`, rotating `logs/qalam.log`, `storage_report()`, Trash-safe cleanup.
+- `persian_ebook/ketab_engine.py`: direct model download into App Support (zero `~/.cache/huggingface` leakage), H1/H2/H3 heading-height splitting fix, page-bottom footnote ordering fix, poetry couplets, RTL tables, figures, searchable PDF.
+- `persian_ebook/exporters.py`: TRUE RTL Word `.docx` (Vazirmatn, `<w:bidi/>`, `<w:rtl/>`, LTR Latin runs, `<w:bidiVisual/>`, Navigation Pane headings, zero app credit inside documents) + clean UTF-8 Markdown `.md`.
+- `persian_ebook/render.py` & `epub.py`: table, code, figure, and hemistich couplet rendering + EPUB asset embedding + dark/light-aware HTML preview.
+- `persian_ebook/convert.py` & `cli.py`: PDF + image support, `--format epub,docx,md,html,pdf,mobi|all`, `--engine auto|ketab|none|tesseract`, `--status`, `--download-models`, `--tail-log`, `--uninstall-data [--dry-run]`.
+- `persian_ebook/updates.py`: fail-closed HTTPS GitHub allowlist + mandatory `SHA256SUMS.txt` + atomic `.app` swap into `~/.Trash` with rollback.
+- `persian_ebook/gui.py`: Ink, Parchment & Deep Teal UI, live EN/FA RTL flip, multi-format checkboxes, engine selector, **Storage & Logs** dialog, 1-click update banner, `Made by Morad` footer credit, `More Apps by Morad` (no RANT).
+- `tools/uninstall.sh`, `scripts/check_harness.py`, `PRODUCT.md`, `DESIGN.md`, `docs/failures/001-legacy-ocr-and-leftover-paths.md`, `tests/test_v03_pipeline.py`.
+
+## Paths on This Mac
+- Repo: `/Users/Morad/C3PO/Qalam`
+- Venv: `/Users/Morad/C3PO/Qalam/.venv` (Python 3.12 + `ketab-ocr==1.8.1` + `PySide6==6.12.1`)
+- App data & models: `~/Library/Application Support/Qalam/` (`models/ketab-ocr/`, `223.15 MB`)
+
+## Open / Optional Next Steps
+- Package & release `v0.3.0` universal/arm64 `.app` zip + `SHA256SUMS.txt` on GitHub so packaged Macs can self-update directly.
+- Optional future plugin mode for `Bina 0.4 Microscopy` (handwritten scans, user-downloaded under CC-BY-NC-4.0).
+- Optional post-OCR proofreading bridge to **Virastar** (or local `ibnsina-3b`).
