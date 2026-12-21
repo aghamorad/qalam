@@ -14,22 +14,38 @@ concurrency:
 
 jobs:
   test:
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Install Qalam
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . pyinstaller
+          python -m pip install -e . pyinstaller pytest python-docx
+
+      - name: Cache Ketab OCR models
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Application Support/Qalam/models/ketab-ocr
+          key: ketab-ocr-v1.8.1-v7-v10
+
+      - name: Ensure Ketab OCR models are downloaded
+        run: python -m persian_ebook.cli --download-models
 
       - name: Install calibre for real MOBI testing
         run: brew install --cask calibre
+
+      - name: Run harness and pytest suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python scripts/check_harness.py
+          pytest -v
 
       - name: Run normalization and regression tests
         run: |
@@ -53,7 +69,7 @@ jobs:
       - name: Exercise CLI and --no-notes
         run: |
           python -m persian_ebook.cli tests/qalam-smoke.pdf \
-            --no-notes -o tests/qalam-smoke-no-notes.epub
+            --format epub --no-notes -o tests/qalam-smoke-no-notes.epub
           python tests/test_epub_output.py tests/converted/qalam-smoke.epub
           python tests/test_epub_output.py tests/qalam-smoke-no-notes.epub --no-notes
 
@@ -80,7 +96,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .epubcheck
-          curl -fsSL             https://github.com/w3c/epubcheck/releases/download/v5.4.0/epubcheck-5.4.0.zip             -o .epubcheck/epubcheck.zip
+          curl -fsSL \
+            https://github.com/w3c/epubcheck/releases/download/v5.4.0/epubcheck-5.4.0.zip \
+            -o .epubcheck/epubcheck.zip
           ditto -x -k .epubcheck/epubcheck.zip .epubcheck/unpacked
           JAR="$(find .epubcheck/unpacked -name 'epubcheck.jar' -print -quit)"
           test -n "$JAR"

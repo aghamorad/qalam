@@ -113,6 +113,41 @@ def _rescue_chapter_headers(pages) -> int:
     return rescued
 
 
+# Footnote marker at start of line (handles "1. ", BiDi ".1 ", and bare "1 ").
+_FOOTNOTE_MARKER_RE = re.compile(
+    r"^(?:[۰-۹0-9]{1,2}\s*[.\-–)]\s*|[.\-–)]\s*[۰-۹0-9]{1,2}\s+|[۱-۹1-9]\s+)\S"
+)
+
+
+def _rescue_footnotes(pages, body_h: float) -> int:
+    """Promote unruled bottom-of-page numbered notes misclassified as Role.BODY."""
+    from ketab_ocr.book.roles import Role
+
+    rescued = 0
+    for page in pages:
+        page_h = float(getattr(page, "height", 0) or 0)
+        if page_h <= 0:
+            continue
+        body_bottom = max(
+            (float(ln.box[3]) for ln in page.lines if ln.role == Role.BODY and ln.box[1] / page_h < 0.78),
+            default=0.0,
+        )
+        for ln in page.lines:
+            if ln.role != Role.BODY:
+                continue
+            y0_rel = float(ln.box[1]) / page_h
+            h = _line_height(ln.box)
+            text = (ln.text or "").strip()
+            if y0_rel < 0.78 or h > body_h * 0.90:
+                continue
+            gap_above = float(ln.box[1]) - body_bottom if body_bottom else 0.0
+            if _FOOTNOTE_MARKER_RE.match(text) and (not body_bottom or gap_above >= body_h * 1.5):
+                ln.role = Role.FOOTNOTE
+                ln.start = True
+                rescued += 1
+    return rescued
+
+
 def _detect_paragraph_style(pages) -> str:
     """Detect whether the scanned book marks paragraphs by RTL first-line indent."""
     from ketab_ocr.book.roles import Role
@@ -330,6 +365,8 @@ def _pages_to_structure(pages, asset_dir: Path, keep_notes: bool = True) -> Stru
 
     fix_book(pages)
     _rescue_chapter_headers(pages)
+    body_h = _body_median_height(pages)
+    _rescue_footnotes(pages, body_h)
     detected_para_style = _detect_paragraph_style(pages)
     opts = NormalizeOptions(
         strip_bidi=True,
@@ -347,7 +384,6 @@ def _pages_to_structure(pages, asset_dir: Path, keep_notes: bool = True) -> Stru
         zwnj_mi_prefix=False,   # preserve printed Persian spacing from OCR
     )
 
-    body_h = _body_median_height(pages)
     tiers = _compute_heading_tiers(pages)
     blocks: list[Block] = []
     open_para: list[str] = []

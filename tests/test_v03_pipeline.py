@@ -276,3 +276,57 @@ def test_v031_typography_and_header_polish(tmp_path):
     assert rescued == 1
     assert p1.lines[0].role == Role.HEADING and p1.lines[0].text == "فصل اول"
     assert p1.lines[1].role == Role.HEADER and p2.lines[0].role == Role.HEADER
+
+
+def test_docx_roundtrip_epub_xml_and_no_notes_smoke(tmp_path):
+    if not ketab_engine.models_status()["ready"]:
+        pytest.skip("Ketab OCR models not downloaded")
+
+    import docx as python_docx
+    import subprocess, sys
+
+    # 1. Verify python-docx opens our generated RTL DOCX cleanly.
+    st = _sample_structure()
+    dpath = exporters.write_docx(st, tmp_path / "rt.docx", RenderOptions(title="آزمون", paragraph_style="indent"))
+    loaded = python_docx.Document(str(dpath))
+    all_text = "\n".join(p.text for p in loaded.paragraphs)
+    assert "فصل اول: تاریخ معاصر" in all_text
+    assert "Cambridge University Press" in all_text
+
+    # 2. Verify --no-notes drops unruled bottom footnote in qalam-smoke.pdf AND EPUB XML parses cleanly.
+    smoke_pdf = tmp_path / "qalam-smoke.pdf"
+    subprocess.run([sys.executable, str(Path(__file__).parent / "make_fixture_pdf.py"), str(smoke_pdf)], check=True)
+    res_keep = conv_mod.convert(smoke_pdf, out_path=tmp_path / "keep.epub", output_format="epub", keep_notes=True)
+    res_drop = conv_mod.convert(smoke_pdf, out_path=tmp_path / "drop.epub", output_format="epub", keep_notes=False)
+    for ep in (res_keep.epub_path, res_drop.epub_path):
+        assert ep and ep.exists()
+        with zipfile.ZipFile(ep) as zf:
+            for name in zf.namelist():
+                if name.endswith((".xml", ".opf", ".ncx", ".xhtml")):
+                    ET.fromstring(zf.read(name))
+    with zipfile.ZipFile(res_keep.epub_path) as zk:
+        keep_xml = "\n".join(zk.read(n).decode("utf-8") for n in zk.namelist() if n.endswith(".xhtml"))
+    with zipfile.ZipFile(res_drop.epub_path) as zd:
+        drop_xml = "\n".join(zd.read(n).decode("utf-8") for n in zd.namelist() if n.endswith(".xhtml"))
+    assert "پانوشت کوچک" in keep_xml
+    assert "پانوشت کوچک" not in drop_xml
+
+    # 3. Verify standalone image OCR path (v10) works cleanly.
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QImage, QPainter
+    app = QGuiApplication.instance() or QGuiApplication([])
+    del app
+    fd = Path(__file__).resolve().parents[1] / "persian_ebook" / "data" / "fonts"
+    fam = QFontDatabase.applicationFontFamilies(QFontDatabase.addApplicationFont(str(fd / "Vazirmatn-Regular.ttf")))[0]
+    img = QImage(1200, 300, QImage.Format.Format_RGB32)
+    img.fill(QColor("white"))
+    p = QPainter(img)
+    p.setPen(QColor("#111111"))
+    p.setFont(QFont(fam, 36))
+    p.drawText(QRectF(60, 80, 1080, 140), int(Qt.AlignmentFlag.AlignCenter), "سلام قلم فارسی")
+    p.end()
+    png = tmp_path / "hello.png"
+    img.save(str(png))
+    res_img = conv_mod.convert(png, out_path=tmp_path / "hello_out", output_format="md,docx")
+    assert res_img.md_path and "سلام قلم فارسی" in res_img.md_path.read_text(encoding="utf-8")
+    assert res_img.docx_path and python_docx.Document(str(res_img.docx_path)).paragraphs

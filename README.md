@@ -8,9 +8,9 @@ Turn Persian PDFs and scanned page images into clean, properly formatted **right
 - **Searchable PDF** (when Ketab OCR reads scanned PDF pages)
 - **MOBI (KF8)** (optional, when `calibre` is installed)
 
-## Why Ketab OCR v10 (and not Dorna / Ibn Sina)
+## Why Ketab OCR v7/v10 (and not Dorna / Ibn Sina)
 - **Dorna** (`PartAI/Dorna2-Llama3.1-8B-Instruct`) and **Ibn Sina** (`ibnsina-llm/ibnsina-1.5b` / `3b`) are **text-only Persian language models** — they cannot read page images directly.
-- **Ketab OCR v1.8.1** (`iw4p/ketab-ocr`, Apache-2.0) is a compact pure-ONNX Persian book OCR + **Docling Heron RT-DETRv2** layout engine (~223 MB total, ~50 lines/sec on laptop CPU, zero PyTorch, zero Tesseract needed). On published benchmarks it achieves `0.10%` CER on Arshasb, `0.67%` on scanned books, and `5.76%` whole-page error (vs Tesseract `11.39%`).
+- **Ketab OCR v1.8.1** (`iw4p/ketab-ocr`, Apache-2.0) is a compact pure-ONNX Persian book OCR + **Docling Heron RT-DETRv2** layout engine (`8/8` models, ~235 MiB total, ~50 lines/sec on laptop CPU, zero PyTorch, zero Tesseract needed). PDFs automatically use **`v7 @ 300 DPI`** (best on scanned books), while standalone images/screenshots use **`v10`**. On published benchmarks it achieves `0.10%` CER on Arshasb, `0.65%` (`v7`) on scanned books, and `5.76%` whole-page error (vs Tesseract `11.39%`).
 
 ## Quick Start (macOS)
 ```bash
@@ -24,7 +24,7 @@ uv pip install --python .venv/bin/python -e . ketab-ocr pytest
 ```bash
 .venv/bin/qalam book.pdf --format epub,docx,md
 .venv/bin/qalam scan.png --format docx,md,html
-.venv/bin/qalam book.pdf --engine ketab --format all -o out/
+.venv/bin/qalam book.pdf --engine ketab --paragraph-style auto --format all -o out/
 .venv/bin/qalam --status
 .venv/bin/qalam --tail-log
 .venv/bin/qalam --uninstall-data --dry-run
