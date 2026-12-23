@@ -139,16 +139,52 @@ def verify_sha256(file_path: Path, expected: str) -> bool:
     return h.hexdigest().lower() == expected.strip().lower()
 
 
+def _fetch_latest_via_redirect(timeout: int = TIMEOUT) -> ReleaseInfo | None:
+    """Zero-API-quota fallback when api.github.com returns HTTP 403/429."""
+    try:
+        latest_page = f"{RELEASES}/latest"
+        validate_url(latest_page)
+        req = urllib.request.Request(latest_page, method="HEAD", headers={"User-Agent": f"qalam/{__version__}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+        if "/releases/tag/" not in final_url:
+            return None
+        tag = final_url.rsplit("/releases/tag/", 1)[-1].split("?")[0].strip("/")
+        version = tag.lstrip("vV")
+        if not version:
+            return None
+        sums_url = f"{RELEASES}/download/{tag}/SHA256SUMS.txt"
+        with _request(sums_url, timeout=timeout) as sresp:
+            if sresp.status != 200:
+                return None
+            sums_text = sresp.read().decode("utf-8", "replace")
+        assets = [
+            {"name": name, "browser_download_url": f"{RELEASES}/download/{tag}/{name}"}
+            for name in parse_checksums(sums_text)
+        ]
+        asset = _pick_macos_asset(assets) or {}
+        return ReleaseInfo(
+            version=version,
+            tag=tag,
+            asset_name=str(asset.get("name") or ""),
+            asset_url=str(asset.get("browser_download_url") or ""),
+            checksum_url=sums_url if asset else "",
+            notes="",
+        )
+    except (urllib.error.URLError, OSError, ValueError, UpdateError):
+        return None
+
+
 def fetch_latest_release(timeout: int = TIMEOUT) -> ReleaseInfo | None:
     """Return latest GitHub release info, or None if unreachable."""
     try:
         with _request(LATEST_API, timeout=timeout,
                       accept="application/vnd.github+json") as resp:
             if resp.status != 200:
-                return None
+                return _fetch_latest_via_redirect(timeout)
             payload = json.loads(resp.read().decode("utf-8", "replace"))
     except (urllib.error.URLError, OSError, ValueError, UpdateError):
-        return None
+        return _fetch_latest_via_redirect(timeout)
     tag = str(payload.get("tag_name") or "").strip()
     version = tag.lstrip("vV")
     if not version:
