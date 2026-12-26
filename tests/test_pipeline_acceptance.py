@@ -245,3 +245,31 @@ def test_no_searchable_pdf_success_with_zero_recognized_text(tmp_path,monkeypatc
     with pytest.raises(ValueError,match=r'(?i)text'):
         c.convert(blank,tmp_path/'out',output_format='pdf',ocr_engine='ketab')
     assert not (tmp_path/'out').exists()
+
+def test_short_native_title_requires_no_ocr_and_is_not_reported_as_a_scan(tmp_path, monkeypatch):
+    src = document(tmp_path / 'short.pdf', ('Chapter one',))
+    monkeypatch.setattr(k, 'run_ketab_ocr', lambda *args, **kw: pytest.fail('unnecessary OCR'))
+    result = c.convert(src, output_format='md')
+    assert result.engine_used == 'pdfkit' and result.scanned_pages == 0
+    assert 'Chapter one' in result.md_path.read_text()
+
+
+def test_short_native_folio_on_a_page_image_still_requires_ocr(tmp_path, monkeypatch):
+    src = tmp_path / 'numbered-scan.pdf'
+    backing = io.BytesIO()
+    img = Image.new('RGB', (400, 500), 'white')
+    # Stand in for a page of scanned print: a single page-sized raster object.
+    img.paste((50, 50, 50), (25, 30, 200, 400))
+    img.save(backing, format='PDF', resolution=72)
+    backing.seek(0)
+    with pikepdf.Pdf.open(backing) as pdf:
+        page = pdf.pages[0]
+        page.obj.Resources.Font = pikepdf.Dictionary(F1=pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica))
+        page.contents_add(b'BT /F1 9 Tf 20 20 Td (Page one) Tj ET')
+        pdf.save(src)
+    class NeedsOCR(Exception): pass
+    def mark(*args, **kwargs): raise NeedsOCR()
+    monkeypatch.setattr(k, 'run_ketab_ocr', mark)
+    with pytest.raises(NeedsOCR):
+        c.convert(src, output_format='md')

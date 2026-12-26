@@ -193,6 +193,7 @@ class Page:
     lines: list[Line]
     defect: str = ""        # why the layer was unusable, "" if it was fine
     ocr: bool = False       # the lines came from OCR, not from the layer
+    short_native: bool = False  # sparse valid text on a native (not scanned) leaf
 
     @property
     def text_chars(self) -> int:
@@ -202,7 +203,7 @@ class Page:
     def looks_scanned(self) -> bool:
         """A page with no usable text layer. PDFKit does not surface images, so
         the text layer itself is the signal - which is the one that matters."""
-        return self.text_chars < 40
+        return self.text_chars < 40 and not self.short_native
 
     @property
     def unreadable(self) -> bool:
@@ -588,8 +589,24 @@ def extract_pdf(path: str | Path, max_pages: int | None = None,
                 f"{path.name}: failed to extract page {i + 1}: {exc}"
             ) from exc
         pages.append(extracted)
-        if use_ocr and extracted.unreadable:
-            pending[i] = page
+
+    # A title leaf can be perfectly readable with fewer than forty characters.
+    # Conversely a full-page scan may have only a selectable folio. Inspect the
+    # actual page objects before using the sparse-text heuristic to request OCR.
+    sparse = [p for p in pages if not p.defect and 0 < p.text_chars < 40]
+    if sparse:
+        import pypdfium2 as pdfium
+        from ketab_ocr.book.source import _is_scan
+        with pdfium.PdfDocument(str(path)) as raw:
+            for leaf in sparse:
+                raw_page = raw[leaf.number]
+                try:
+                    w, h = raw_page.get_size()
+                    leaf.short_native = w > 0 and h > 0 and not _is_scan(raw_page, w * h)
+                finally:
+                    raw_page.close()
+    if use_ocr:
+        pending = {p.number: doc.pageAtIndex_(p.number) for p in pages if p.unreadable}
 
     if not use_ocr:
         if not probe_only:
