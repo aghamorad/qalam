@@ -46,8 +46,17 @@ def test_real_ocr_mixed_native_and_scanned_leaves(tmp_path):
             pix_before=before.render(scale=1).to_pil().tobytes();pix_after=after.render(scale=1).to_pil().tobytes()
             assert pix_before==pix_after and before.get_size()==after.get_size()
             if i in (0,2): assert ('ALPHA' if i==0 else 'OMEGA') in tx
-            else: assert ('فارسی' in tx or 'یسراف' in tx)
+            else:
+                assert 'فارسی' in tx and '۱۲۳۴' in tx
+                assert after.get_textpage().search('فارسی').get_next() is not None
             rows.append((i+1, len(tx)))
+    from Quartz import PDFDocument
+    from Foundation import NSURL
+    native = PDFDocument.alloc().initWithURL_(NSURL.fileURLWithPath_(str(r.searchable_pdf_path)))
+    for expected_index, phrase in enumerate(('ALPHA', 'فارسی', 'OMEGA')):
+        hits = native.findString_withOptions_(phrase, 0)
+        assert hits
+        assert {native.indexForPage_(p) for hit in hits for p in hit.pages()} == {expected_index}
     assert old==digest(source.read_bytes())
     for n in ('md_path','html_path'):
         s=getattr(r,n).read_text()
