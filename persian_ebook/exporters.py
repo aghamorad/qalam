@@ -12,6 +12,7 @@ applies strictly to software UI, never to documents.
 from __future__ import annotations
 
 import io
+from urllib.parse import quote
 import re
 import zipfile
 from datetime import datetime, timezone
@@ -104,7 +105,7 @@ def structure_to_markdown(structure: Structure, opts: RenderOptions) -> str:
             src = (b.meta.get("rel_src") or b.meta.get("src") or "").strip()
             caption = (b.meta.get("caption") or b.text or "").strip()
             if src:
-                out.append(f"![{_md_escape(caption)}]({src})")
+                out.append(f"![{_md_escape(caption)}]({quote(src)})")
             if caption:
                 out.append(f"*{_md_escape(caption)}*")
         elif kind == "caption":

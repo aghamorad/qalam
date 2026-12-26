@@ -670,13 +670,71 @@ def _pages_to_structure(pages, asset_dir: Path, keep_notes: bool = True) -> Stru
     )
 
 
-def _iter_pages_hi_res(source: Path, page_nums: list[int] | None, is_pdf: bool):
+def _check_image_size(image):
+    if image.width * image.height > 36_000_000:
+        raise ValueError("This image exceeds 36 megapixels; resize or split it before OCR.")
+
+
+def _write_full_searchable_pdf(source, analyzed, pages_dir, candidate):
+    """The upstream writer outputs ONLY pages needing OCR. Patch those back
+    into a copy of the input; never discard interleaved original text pages.
+    Keep the original page-tree objects (bookmarks and internal destinations).
+    """
+    import pikepdf
+    from ketab_ocr.book.output.searchable_pdf import write_searchable_pdf
+
+    if not analyzed or any(p.source is None or p.source.index != i
+                           for i, p in enumerate(analyzed)):
+        raise ValueError("OCR did not return the requested PDF pages in order.")
+    if not any(p.source.has_text or any(ln.visual.strip() for ln in p.lines) for p in analyzed):
+        raise ValueError("No searchable text was found on the requested PDF pages.")
+    indices = [p.source.index for p in analyzed if not p.source.has_text]
+    with pikepdf.Pdf.open(source) as full:
+        if len(analyzed) > len(full.pages):
+            raise ValueError("OCR page count does not match the source.")
+        if not indices and len(analyzed) == len(full.pages):
+            shutil.copyfile(source, candidate)
+            return
+        del full.pages[len(analyzed):]
+        if indices:
+            delta = candidate.with_name("ocr-pages-only.pdf")
+            written = write_searchable_pdf(analyzed, pages_dir, delta)
+            if written != len(indices):
+                raise ValueError("Searchable PDF writer did not produce all requested OCR pages.")
+            with pikepdf.Pdf.open(delta) as replacement:
+                if len(replacement.pages) != written:
+                    raise ValueError("Searchable PDF page count changed unexpectedly.")
+                for i, pg in zip(indices, replacement.pages):
+                    # Only content and resources need replacement on pages that
+                    # retained their source frame. Otherwise keep the rebuilt
+                    # page geometry from the OCR writer.
+                    original = full.pages[i]
+                    if (list(original.mediabox) == list(pg.mediabox)
+                            and list(original.cropbox) == list(pg.cropbox)
+                            and original.obj.get("/Rotate", 0) == pg.obj.get("/Rotate", 0)):
+                        for key in ("/Contents", "/Resources"):
+                            obj = pg.obj[key]
+                            original.obj[key] = full.copy_foreign(replacement.make_indirect(obj))
+                    else:
+                        imported = pikepdf.Page(full.copy_foreign(pg.obj))
+                        original.emplace(imported)
+        full.save(candidate)
+
+
+def _iter_pages_hi_res(source: Path, page_nums: Sequence[int] | None, is_pdf: bool):
     """Render PDF pages at 300 DPI (up to 3200 px) for maximum Persian OCR accuracy."""
-    from ketab_ocr.book.source import PageImage, _is_scan, colour_or_gray, iter_pages
+    from ketab_ocr.book.source import PageImage, _is_scan, colour_or_gray
     from ketab_ocr.book.page import Source
 
     if not is_pdf:
-        yield from iter_pages(source, None)
+        from PIL import Image, ImageOps
+        with Image.open(source) as image:
+            for number in page_nums or range(1, getattr(image, "n_frames", 1) + 1):
+                image.seek(number - 1)
+                _check_image_size(image)
+                # Process one source frame at a time; don't inflate all TIFF pages.
+                yield PageImage(f"{source.stem[:30]}_p{number:04d}",
+                                colour_or_gray(ImageOps.exif_transpose(image)), None)
         return
 
     import pypdfium2 as pdfium
@@ -720,18 +778,27 @@ def run_ketab_ocr(
     """
     from ketab_ocr.book.convert import load_models
     from ketab_ocr.book.layout.analyze import analyze_page
-    from ketab_ocr.book.output.searchable_pdf import write_searchable_pdf
-
     if progress:
         progress(0.04, "Checking OCR models…")
 
-    def dl_prog(frac: float, msg: str):
-        if progress:
-            progress(0.04 + 0.22 * frac, msg)
-
-    m_dir = ensure_models(progress=dl_prog)
-
     is_pdf = source.suffix.lower() == ".pdf"
+    if is_pdf:
+        import pypdfium2 as pdfium
+        with pdfium.PdfDocument(str(source)) as pdf_doc:
+            total_pages = len(pdf_doc)
+    else:
+        from PIL import Image
+        with Image.open(source) as header:
+            _check_image_size(header)
+            total_pages = getattr(header, "n_frames", 1)
+            if total_pages > 1 and header.format != "TIFF":
+                raise ValueError("Animated images cannot be treated as book pages. Export a TIFF or PDF.")
+    limit = min(total_pages, max_pages) if max_pages is not None else total_pages
+    if limit <= 0:
+        raise ValueError("No pages selected for OCR.")
+    page_nums = range(1, limit + 1)
+    # Provision only on explicit request (CLI --download-models / Storage).
+    m_dir = require_models()
     reader_version = "v7" if is_pdf else "v10"
     if progress:
         progress(0.28, f"Loading Ketab OCR ({reader_version} + layout)…")
@@ -742,17 +809,6 @@ def run_ketab_ocr(
     assets_dir.mkdir(parents=True, exist_ok=True)
     pages_dir.mkdir(parents=True, exist_ok=True)
 
-    total_pages = 1
-    page_nums: list[int] | None = None
-    if is_pdf:
-        import pypdfium2 as pdfium
-        pdf_doc = pdfium.PdfDocument(str(source))
-        total_pages = len(pdf_doc)
-        pdf_doc.close()
-        if max_pages is not None and max_pages > 0:
-            page_nums = list(range(1, min(max_pages, total_pages) + 1))
-
-    limit = len(page_nums) if page_nums is not None else total_pages
     analyzed = []
     for k, item in enumerate(_iter_pages_hi_res(source, page_nums, is_pdf)):
         if progress:
@@ -774,9 +830,8 @@ def run_ketab_ocr(
     searchable_pdf: Path | None = None
     if want_searchable_pdf and is_pdf:
         candidate = work_dir / "searchable.pdf"
-        written = write_searchable_pdf(analyzed, pages_dir, candidate)
-        if written and candidate.is_file():
-            searchable_pdf = candidate
+        _write_full_searchable_pdf(source, analyzed, pages_dir, candidate)
+        searchable_pdf = candidate
 
     asset_bytes: dict[str, bytes] = {}
     for b in structure.blocks:

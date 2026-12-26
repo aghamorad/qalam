@@ -171,9 +171,14 @@ def rasterize_to(pdf_page, out: Path, dpi: int = DPI) -> tuple[int, int]:
     the media box, so 300 dpi is 300 dpi whatever size the page is.
     """
     media = pdf_page.boundsForBox_(MEDIA_BOX)
-    scale = dpi / 72.0
-    width = int(round(float(media.size.width) * scale))
-    height = int(round(float(media.size.height) * scale))
+    w, h = float(media.size.width), float(media.size.height)
+    if not (0 < w < float("inf") and 0 < h < float("inf") and dpi > 0):
+        raise OcrError("page has no usable dimensions")
+    # Keep exceptionally large maps/foldouts in the bounded bitmap path instead
+    # of attempting gigabytes of allocation at an unbounded nominal DPI.
+    scale = min(dpi / 72.0, 4096 / max(w, h))
+    width = int(round(w * scale))
+    height = int(round(h * scale))
     if width <= 0 or height <= 0:
         raise OcrError("page has no usable dimensions")
 

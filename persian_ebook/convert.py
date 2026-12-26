@@ -16,15 +16,16 @@ and optional KF8 MOBI (via calibre).
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
-import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import epub, exporters, ketab_engine, ocr, paths, render
-from .extract import Document, extract_pdf
+from .export_batch import ExportBatch
+from .extract import Document, extract_pdf, open_readable_pdf
 from .fonts import FontChoice, pick
 from .mobi import build_mobi
 from .normalize import NormalizeOptions, looks_mirrored, normalize
@@ -179,13 +180,15 @@ def render_options(doc: Document | None = None, title: str = "", author: str = "
 
 
 def _resolve_target(requested: Path | None, out_dir: Path, stem: str, ext: str, single: bool) -> Path:
-    if requested is not None:
-        if requested.suffix == "" or (not single and requested.is_dir()):
-            return requested / f"{stem}{ext}"
-        if single:
-            return requested if requested.suffix.lower() == ext else requested.with_suffix(ext)
-        return requested.parent / f"{requested.stem}{ext}"
-    return out_dir / f"{stem}{ext}"
+    if requested is None:
+        return out_dir / f"{stem}{ext}"
+    if requested.is_dir() or not requested.suffix:
+        return requested / f"{stem}{ext}"
+    if single:
+        if requested.suffix.lower() != Path("out" + ext).suffix:
+            raise ValueError(f"Output extension must be {Path('out' + ext).suffix}, or select a folder.")
+        return requested
+    raise ValueError("Choose an output folder, not a filename, for multiple formats.")
 
 
 def _probe_needs_ketab(doc: Document) -> bool:
@@ -216,8 +219,10 @@ def convert(source: str | Path, out_path: str | Path | None = None,
     started = time.monotonic()
     logger = paths.get_logger()
     source = Path(source)
-    if not source.exists():
+    if not source.is_file():
         raise FileNotFoundError(f"{source.name}: file not found")
+    if max_pages is not None and (isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1):
+        raise ValueError("The page limit must be a positive whole number.")
     suffix = source.suffix.lower()
     if suffix not in SUPPORTED_INPUT_SUFFIXES:
         raise ValueError(f"Unsupported input file type: {suffix or source.name}")
@@ -243,6 +248,8 @@ def convert(source: str | Path, out_path: str | Path | None = None,
             progress(frac, msg)
 
     is_image = suffix in ketab_engine.IMAGE_EXTENSIONS
+    if is_image and engine_choice == "tesseract":
+        raise ValueError("The Tesseract route accepts PDFs only. Choose Ketab for images.")
     if is_image and engine_choice == "none":
         raise ValueError("Image files require OCR. Switch engine to Auto or Ketab OCR.")
 
@@ -250,6 +257,7 @@ def convert(source: str | Path, out_path: str | Path | None = None,
     asset_bytes: dict[str, bytes] = {}
     searchable_src: Path | None = None
     work_dir: Path | None = None
+    batch: ExportBatch | None = None
     engine_used = "pdfkit"
     pages_read = 0
     pages_total = 0
@@ -262,6 +270,8 @@ def convert(source: str | Path, out_path: str | Path | None = None,
         doc: Document | None = None
 
         if is_image or engine_choice == "ketab":
+            if not is_image:
+                open_readable_pdf(source)  # same document permissions as text-layer mode
             use_ketab = True
         else:
             step(0.03, "Reading PDF text layer…")
@@ -271,15 +281,13 @@ def convert(source: str | Path, out_path: str | Path | None = None,
                 engine_used = "tesseract" if doc.ocr_pages else "pdfkit"
             else:
                 # Inspect the embedded PDF text layer first without invoking Tesseract.
-                doc = extract_pdf(source, max_pages=max_pages, use_ocr=False)
+                doc = extract_pdf(source, max_pages=max_pages, use_ocr=False, probe_only=(engine_choice == "auto"))
                 if engine_choice == "auto" and _probe_needs_ketab(doc) and ketab_engine.is_available():
                     # Any scanned or broken page triggers Ketab OCR cleanly.
                     use_ketab = True
                     scanned_pages = doc.scanned_pages
                 elif engine_choice == "auto" and _probe_needs_ketab(doc) and not ketab_engine.is_available():
-                    warnings.append(
-                        f"{doc.scanned_pages} scanned page(s) detected, but Ketab OCR is not installed."
-                    )
+                    raise ValueError("This PDF needs OCR. Install Ketab OCR or explicitly choose another engine.")
 
         if use_ketab:
             if not ketab_engine.is_available():
@@ -334,6 +342,9 @@ def convert(source: str | Path, out_path: str | Path | None = None,
             if repairs.get("brackets_repaired"):
                 warnings.append(f"{repairs['brackets_repaired']} mirrored bracket pair(s) repaired.")
 
+        if not structure.blocks and (formats != ["pdf"] or not searchable_src):
+            raise ValueError("No readable text or figures found. Check the source or select OCR for a scan.")
+
         guess_t, guess_a = guess_title_author_from_path(source, meta)
         final_title = title.strip() or guess_t
         final_author = author.strip() or guess_a
@@ -374,65 +385,73 @@ def convert(source: str | Path, out_path: str | Path | None = None,
             author=final_author,
         )
 
-        temp_epub_dir = None
-        build_epub_path: Path | None = None
-        if "epub" in formats or "mobi" in formats:
-            if "epub" in formats:
-                result.epub_path = _resolve_target(requested, out_dir, stem, ".epub", single)
-                build_epub_path = result.epub_path
-            else:
-                temp_epub_dir = tempfile.TemporaryDirectory(prefix="qalam-mobi-")
-                build_epub_path = Path(temp_epub_dir.name) / f"{stem}.epub"
-            step(0.83, "Writing RTL EPUB 3…")
-            epub.build(structure, build_epub_path, opts, font=font, asset_bytes=asset_bytes)
-
-        if "mobi" in formats and build_epub_path is not None:
-            result.mobi_path = _resolve_target(requested, out_dir, stem, ".mobi", single)
-            step(0.88, "Building KF8 MOBI via calibre…")
-            build_mobi(build_epub_path, result.mobi_path)
-
-        if "docx" in formats:
-            result.docx_path = _resolve_target(requested, out_dir, stem, ".docx", single)
-            step(0.90, "Writing RTL Word (.docx)…")
-            exporters.write_docx(structure, result.docx_path, opts)
-
-        if "md" in formats:
-            result.md_path = _resolve_target(requested, out_dir, stem, ".md", single)
-            step(0.93, "Writing Markdown (.md)…")
-            exporters.write_markdown(structure, result.md_path, opts)
-            if asset_bytes:
-                ketab_engine.copy_assets_beside(asset_bytes, result.md_path.parent)
-
-        if "html" in formats or preview_extra:
-            target = (
-                _resolve_target(requested, out_dir, stem, ".html", single)
-                if "html" in formats
-                else (result.primary_path or (out_dir / stem)).with_suffix(".preview.html")
-            )
-            step(0.96, "Writing RTL HTML…")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(
-                render.preview_html(structure, opts, epub._font_files(font), asset_bytes=asset_bytes),
-                encoding="utf-8",
-            )
-            if "html" in formats:
-                result.html_path = target
-            else:
-                result.preview_path = target
-
+        # Select a coherent set of names before writing anything, including the
+        # sidecar figures. A normal GUI rerun makes a new copy, never overwrites.
+        pdf_from_layer = (not is_image and doc is not None and not use_ketab
+                          and all(p.text_chars > 0 and not p.defect and not p.ocr for p in doc.pages))
+        if "pdf" in formats and not (searchable_src or pdf_from_layer):
+            raise ValueError("Searchable PDF needs a readable PDF layer or Ketab OCR on a PDF; "
+                             "deselect PDF for images or the Tesseract route.")
+        suffixes = {fmt: "." + fmt for fmt in formats}
         if "pdf" in formats:
-            if searchable_src and searchable_src.is_file():
-                target = _resolve_target(requested, out_dir, stem, ".searchable.pdf", single)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(searchable_src, target)
-                result.searchable_pdf_path = target
+            suffixes["pdf"] = ".searchable.pdf"
+        for copy_no in range(1, 10001):
+            name = stem if copy_no == 1 else f"{stem} ({copy_no})"
+            targets = {fmt: _resolve_target(requested, out_dir, name, ext, single)
+                       for fmt, ext in suffixes.items()}
+            if preview_extra:
+                targets["preview"] = next(iter(targets.values())).with_suffix(".preview.html")
+            if asset_bytes and "md" in formats:
+                targets["figures"] = targets["md"].with_suffix(".assets")
+            if requested is not None or not any(os.path.lexists(p) for p in targets.values()):
+                break
+        else:
+            raise FileExistsError("Too many existing exports. Choose another destination.")
+        batch = ExportBatch(list(targets.values()))
+        stage = {fmt: batch.staged(p) for fmt, p in targets.items()}
+        if "epub" in formats or "mobi" in formats:
+            built = stage.get("epub") or (batch.root / ".mobi-input.epub")
+            step(0.83, "Writing RTL EPUB 3…")
+            epub.build(structure, built, opts, font=font, asset_bytes=asset_bytes)
+            if "mobi" in formats:
+                step(0.88, "Building KF8 MOBI via calibre…")
+                build_mobi(built, stage["mobi"])
+        if "docx" in formats:
+            step(0.90, "Writing RTL Word (.docx)…")
+            exporters.write_docx(structure, stage["docx"], opts)
+        if "md" in formats:
+            step(0.93, "Writing Markdown (.md)…")
+            md_structure = structure
+            if asset_bytes:
+                rel_dir = targets["figures"].name
+                stage["figures"].mkdir()
+                for rel, data in asset_bytes.items():
+                    (stage["figures"] / Path(rel).name).write_bytes(data)
+                md_structure = replace(structure, blocks=[
+                    replace(b, meta={**b.meta, "rel_src": f"{rel_dir}/{Path(b.meta['rel_src']).name}"})
+                    if b.kind == "figure" and b.meta.get("rel_src") in asset_bytes else b
+                    for b in structure.blocks])
+            exporters.write_markdown(md_structure, stage["md"], opts)
+        if "html" in formats or preview_extra:
+            step(0.96, "Writing RTL HTML…")
+            (stage.get("html") or stage["preview"]).write_text(
+                render.preview_html(structure, opts, epub._font_files(font), asset_bytes=asset_bytes),
+                encoding="utf-8")
+        if "pdf" in formats:
+            if searchable_src is not None:
+                shutil.copyfile(searchable_src, stage["pdf"])
+            elif pages_read == pages_total:
+                shutil.copyfile(source, stage["pdf"])
             else:
-                warnings.append(
-                    "Searchable PDF is only generated when Ketab OCR reads a scanned PDF."
-                )
-
-        if temp_epub_dir is not None:
-            temp_epub_dir.cleanup()
+                import pikepdf
+                with pikepdf.Pdf.open(source) as original:
+                    del original.pages[pages_read:]
+                    original.save(stage["pdf"])
+        batch.publish()
+        for fmt, attr in (("md","md_path"),("epub","epub_path"),("mobi","mobi_path"),
+                          ("html","html_path"),("docx","docx_path"),("pdf","searchable_pdf_path"),
+                          ("preview","preview_path")):
+            setattr(result, attr, targets.get(fmt))
 
         result.elapsed = time.monotonic() - started
         logger.info(
@@ -453,5 +472,7 @@ def convert(source: str | Path, out_path: str | Path | None = None,
         logger.error("convert_failed file=%s error=%s: %s", source.name, type(exc).__name__, exc)
         raise
     finally:
+        if batch is not None:
+            batch.close()
         if work_dir is not None:
             ketab_engine.cleanup_temp(work_dir)

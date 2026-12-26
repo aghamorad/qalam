@@ -21,6 +21,7 @@ The archive layout is the one the spec prescribes:
 """
 
 import uuid
+from urllib.parse import quote
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -150,12 +151,12 @@ def _opf(chapters, opts, book_id: str, modified: str, font_names: list[str],
                         f'media-type="application/xhtml+xml"/>')
         spine.append(f'    <itemref idref="ch{i:03d}"/>')
     for key, name in font_names:
-        manifest.append(f'    <item id="font-{key}" href="fonts/{name}" '
+        manifest.append(f'    <item id="font-{key}" href="fonts/{quote(name)}" '
                         f'media-type="font/{Path(name).suffix.lstrip(".").lower()}"/>')
     for idx, rel in enumerate(asset_names or [], start=1):
         ext = Path(rel).suffix.lstrip(".").lower() or "png"
         mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
-        manifest.append(f'    <item id="asset-{idx}" href="{rel}" media-type="{mime}"/>')
+        manifest.append(f'    <item id="asset-{idx}" href="{quote(rel)}" media-type="{mime}"/>')
 
     return f"""<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0"
@@ -193,7 +194,7 @@ def build(structure: Structure, out_path: str | Path, opts: RenderOptions,
     outline = render.assign_anchors(chapters)
 
     def epub_href(p: Path) -> str:
-        return f"../fonts/{p.name}"
+        return f"../fonts/{quote(p.name)}"
 
     faces_css = render.font_faces_css(face_files, opts.font_family, epub_href)
     style = render.css(opts, faces_css, structure.paragraph_style)

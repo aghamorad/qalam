@@ -537,9 +537,20 @@ def _extract_page(page, index: int, block_ids: dict) -> Page:
                 defect=_layer_defect(lines))
 
 
+def open_readable_pdf(path: Path):
+    doc = PDFDocument.alloc().initWithURL_(NSURL.fileURLWithPath_(str(path)))
+    if doc is None:
+        raise ValueError(f"{path.name}: could not be opened")
+    if doc.isLocked():
+        raise ValueError(f"{path.name} is password protected")
+    if not doc.allowsCopying():
+        raise ValueError(f"{path.name}: this PDF does not permit copying its contents")
+    return doc
+
+
 def extract_pdf(path: str | Path, max_pages: int | None = None,
                 sort: bool = False, use_ocr: bool = True,
-                ocr_dpi: int = ocr.DPI, progress=None) -> Document:
+                ocr_dpi: int = ocr.DPI, progress=None, *, probe_only: bool = False) -> Document:
     """Read a PDF into positioned lines.
 
     max_pages bounds the work - useful for probing a large book without paying
@@ -554,11 +565,7 @@ def extract_pdf(path: str | Path, max_pages: int | None = None,
     """
     del sort
     path = Path(path)
-    doc = PDFDocument.alloc().initWithURL_(NSURL.fileURLWithPath_(str(path)))
-    if doc is None:
-        raise ValueError(f"{path.name}: could not be opened")
-    if doc.isLocked():
-        raise ValueError(f"{path.name} is password protected")
+    doc = open_readable_pdf(path)
 
     total = int(doc.pageCount())
     limit = total if max_pages is None else min(max_pages, total)
@@ -585,7 +592,8 @@ def extract_pdf(path: str | Path, max_pages: int | None = None,
             pending[i] = page
 
     if not use_ocr:
-        _refuse_boxed(pages)
+        if not probe_only:
+            _refuse_boxed(pages)
         read, engine, problem = 0, "", ""
     elif pending:
         read, engine, problem = _ocr_pages(pending, pages, block_ids,
@@ -632,7 +640,7 @@ def _refuse_boxed(pages: list[Page]) -> None:
         raise ValueError(
             f"{page.number + 1}: text layer is not readable "
             f"({page.defect} {_defect_detail(page.lines, page.defect)}) and "
-            "tesseract is not installed to read the page again"
+            "OCR did not replace this text; select a working OCR engine"
         )
 
 
@@ -745,11 +753,7 @@ def check_layer(path: str | Path, sample: int = 5, dpi: int = ocr.DPI,
     engine = ocr.find_tesseract()
     if engine is None:
         raise ValueError("tesseract is not installed")
-    doc = PDFDocument.alloc().initWithURL_(NSURL.fileURLWithPath_(str(path)))
-    if doc is None:
-        raise ValueError(f"{path.name}: could not be opened")
-    if doc.isLocked():
-        raise ValueError(f"{path.name} is password protected")
+    doc = open_readable_pdf(path)
 
     block_ids: dict = {}
     candidates: list[tuple[int, object, Page]] = []

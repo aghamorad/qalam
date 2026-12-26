@@ -20,6 +20,7 @@ a real XML parser, and an unclosed tag or a bare `&` fails the whole book.
 """
 
 import html
+from urllib.parse import quote
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,7 +55,7 @@ class Chapter:
 
 def esc(text: str) -> str:
     """XML-escape, keeping the characters that carry meaning in Persian text."""
-    return html.escape(text, quote=False)
+    return html.escape(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", text), quote=True)
 
 
 def runs_html(block: Block) -> str:
@@ -122,7 +123,7 @@ def block_xhtml(block: Block, opts: RenderOptions) -> str:
         if not rel_src:
             return f'      <p class="caption">{esc(caption)}</p>' if caption else ""
         img_prefix = "../" if opts.chapter_break_at >= 0 else ""
-        src = f"{img_prefix}{rel_src}" if not rel_src.startswith("data:") else rel_src
+        src = f"{img_prefix}{quote(rel_src)}" if not rel_src.startswith("data:") else rel_src
         cls = ' class="ornament"' if block.meta.get("label") == "ornament" else ""
         cap = f"\n        <figcaption>{esc(caption)}</figcaption>" if caption else ""
         return (f'      <figure{cls}>\n        <img src="{esc(src)}" alt="{esc(caption)}"/>'

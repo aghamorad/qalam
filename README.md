@@ -66,3 +66,21 @@ No publisher signing or notarization is implied for older downloads.
 
 ## Credits & License
 Written by Morad. MIT License (code). Bundled **Vazirmatn** is SIL OFL 1.1. **Ketab OCR** models are Apache-2.0 (`iw4p/ketab-ocr`).
+
+### What to expect from conversion
+
+Conversion runs locally. If a scan needs OCR, download the verified models once
+in **Storage & Logs → Download OCR Models** or with `qalam --download-models`.
+An ordinary conversion never starts that download itself.
+
+The default `converted/` folder keeps earlier exports: a repeat uses names such
+as `book (2).epub`. With an explicit output file or directory, pick a fresh
+name rather than overwriting an existing file. All selected writers must
+finish before their output is published. Markdown figures travel with the
+adjacent `book.assets/` folder.
+
+For mixed PDFs, the searchable PDF includes both the original selectable pages
+and the OCR pages, in source order. A positive `--pages N` limits the export
+to the first N leaves (or TIFF frames). JPEG, PNG and TIFF can produce reading
+formats, not a searchable PDF; choose those formats explicitly. Check names,
+numbers and page breaks against the source before publication.

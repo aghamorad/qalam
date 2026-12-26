@@ -112,6 +112,9 @@ def check_layer_report(source: Path, count: int) -> int:
             continue
         verdict = "ok" if s.agreement >= _AGREE_OK else ("suspect" if s.agreement >= _AGREE_SUSPECT else "mismatch")
         print(f"  p{s.page:<5} {s.agreement * 100:5.1f}%  layer={s.layer_chars:>5}  ocr={s.ocr_chars:>5}  {verdict}")
+    if not any(not s.note and s.ocr_chars > 0 for s in samples):
+        print("No sampled page could be compared.", file=sys.stderr)
+        return 1
     return 0
 
 
