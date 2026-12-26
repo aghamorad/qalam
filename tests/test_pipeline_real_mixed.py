@@ -22,8 +22,10 @@ def test_real_ocr_mixed_native_and_scanned_leaves(tmp_path):
     R = tmp_path
     def digest(data):
         return hashlib.sha256(data).hexdigest()
-    subprocess.run([sys.executable, str(Path(__file__).with_name('make_fixture_pdf.py')),
+    subprocess.run([sys.executable, str(Path(__file__).with_name('make_mirrored_fixture_pdf.py')),
                     str(R/'persian-vector.pdf')], check=True)
+    # Deliberately rasterize the digit-bearing mirrored fixture; the separate
+    # native fixture is for verifying PDFKit without OCR.
     raw=(R/'persian-vector.pdf').read_bytes()
     with f.PdfDocument(raw) as original:
         bitmap=original[0].render(scale=2.2); image=bitmap.to_pil().copy()
