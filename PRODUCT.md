@@ -7,8 +7,8 @@ Turn Persian PDFs and scanned page images into clean, properly formatted right-t
 - Works out of the box on **`Auto`** mode with zero accounts, zero API keys, and zero terminal setup.
 - Clean born-digital PDFs use fast Apple PDFKit extraction; scanned PDFs, broken layers, and image files automatically use local **Ketab OCR v10 + Docling Heron layout detection** (Apache-2.0, pure ONNX Runtime on CPU).
 - Full bilingual **English (LTR) / Persian (RTL)** UI switching live.
-- **Observable & cleanly uninstallable:** settings, models, cache, and rotating logs all reside inside `~/Library/Application Support/Qalam/`; in-app **Storage & Logs** dialog and `tools/uninstall.sh` move everything safely to `~/.Trash` with zero leftovers.
-- **1-click in-app self-updater:** fail-closed HTTPS GitHub host check + mandatory `SHA256SUMS.txt` + atomic macOS `.app` swap into `~/.Trash` with rollback.
+- **Observable & cleanly uninstallable:** settings, models, cache, and rotating logs all reside inside `~/Library/Application Support/Qalam/`; in-app **Storage & Logs** dialog and `tools/uninstall.sh` move recognized runtime entries to `~/.Trash`; unknown neighbors are retained.
+- **Update checks:** Qalam offers the exact official stable release page. The current build does not automatically replace itself. A SHA-256 checksum verifies bytes, not the publisher's identity.
 
 ## Non-Goals
 - No cloud uploads (100% local processing).

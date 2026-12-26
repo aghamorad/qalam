@@ -1,24 +1,13 @@
-"""Quiet, fail-closed in-app self-updater for Qalam.
-
-Rules enforced here:
-- Only official HTTPS GitHub hosts are accepted for downloads and checksums.
-- ``SHA256SUMS.txt`` is mandatory; installation refuses to proceed if missing
-  or if the downloaded archive's SHA-256 does not match.
-- On macOS, a running ``.app`` bundle is replaced atomically by a detached
-  helper script that moves the previous bundle safely into ``~/.Trash`` and
-  rolls back automatically if the swap fails, then relaunches.
-- Offline/rate-limited checks fail quietly without interrupting the user.
+"""Discover stable Qalam releases. An archive hash is not publisher signing.
+Never replace the live app, remove quarantine, or quit Qalam from this module.
 """
-
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import platform
 import re
-import shlex
-import subprocess
-import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -32,18 +21,16 @@ from . import GITHUB_REPO, __version__
 REPO = GITHUB_REPO
 RELEASES = f"https://github.com/{REPO}/releases"
 LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
-ALLOWED_HOSTS = frozenset({
-    "github.com",
-    "api.github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-})
+ALLOWED_HOSTS = frozenset({"github.com", "api.github.com", "objects.githubusercontent.com",
+                           "release-assets.githubusercontent.com"})
 TIMEOUT = 9
-_SHA_LINE = re.compile(r"^([a-fA-F0-9]{64})\s+\*?(.+?)\s*$")
+_SHA_LINE = re.compile(r"^([a-fA-F0-9]{64})\s+\*?([^/\\\s]+)$")
+_TAG = re.compile(r"v(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}\Z")
+MAX_ARCHIVE = 1024 ** 3
 
 
 class UpdateError(RuntimeError):
-    """Raised when an update cannot be verified or safely installed."""
+    """Update candidate could not be verified."""
 
 
 @dataclass(frozen=True)
@@ -54,307 +41,201 @@ class ReleaseInfo:
     asset_url: str
     checksum_url: str
     notes: str = ""
+    asset_sha256: str = ""  # pinned when reviewed, not filled from a later download
 
 
 def parts(version: str) -> list[int]:
-    """"v1.2.10" -> [1, 2, 10]. Anything unparseable counts as zero."""
-    out: list[int] = []
-    for piece in str(version).strip().lstrip("vV").split("."):
-        digits = "".join(c for c in piece if c.isdigit())
-        out.append(int(digits) if digits else 0)
-    return out
+    bare = str(version).removeprefix("v")
+    return [int(x) for x in bare.split(".")] if _TAG.fullmatch("v" + bare) else []
 
 
 def is_newer(candidate: str, mine: str) -> bool:
     a, b = parts(candidate), parts(mine)
-    for i in range(max(len(a), len(b))):
-        x = a[i] if i < len(a) else 0
-        y = b[i] if i < len(b) else 0
-        if x != y:
-            return x > y
-    return False
+    return bool(a and b and a > b)
+
+
+def release_page(release: ReleaseInfo) -> str:
+    if not _TAG.fullmatch(release.tag) or release.tag != f"v{release.version}":
+        raise UpdateError("Expected an exact stable Qalam version.")
+    return f"{RELEASES}/tag/{release.tag}"
 
 
 def validate_url(url: str) -> str:
-    """Allow only HTTPS URLs hosted on official GitHub domains."""
-    parsed = urllib.parse.urlparse(url.strip())
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in ALLOWED_HOSTS:
-        raise UpdateError(f"Blocked untrusted update URL: {host or url}")
-    return url.strip()
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme != "https" or parsed.netloc not in ALLOWED_HOSTS or
+            any(ord(c) < 33 for c in url)):
+        raise UpdateError("Refusing untrusted release address.")
+    return url
 
 
-def _request(url: str, timeout: int = TIMEOUT, accept: str = "*/*"):
-    validate_url(url)
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": accept,
-            "User-Agent": f"qalam/{__version__}",
-        },
-    )
-    return urllib.request.urlopen(req, timeout=timeout)
+def _allowed_hop(source: str, target: str) -> str:
+    validate_url(source)
+    validate_url(target)
+    s, t = urllib.parse.urlsplit(source), urllib.parse.urlsplit(target)
+    if (source == RELEASES + "/latest" and t.netloc == "github.com" and
+            target.startswith(RELEASES + "/tag/") and _TAG.fullmatch(target[len(RELEASES + "/tag/"):])):
+        return target
+    cdn = {"objects.githubusercontent.com", "release-assets.githubusercontent.com"}
+    if ((s.netloc in cdn or (s.netloc == "github.com" and
+            s.path.startswith(f"/{REPO}/releases/download/"))) and t.netloc in cdn):
+        return target
+    raise UpdateError("Unexpected release redirect.")
 
 
-def _pick_macos_asset(assets: list[dict]) -> dict | None:
-    """Prefer universal/arm64 macOS zip matching Qalam."""
-    zips = [
-        a for a in assets
-        if str(a.get("name", "")).lower().endswith(".zip")
-        and "qalam" in str(a.get("name", "")).lower()
-    ]
-    if not zips:
-        return None
-    for needle in ("universal", "arm64", "macos", ""):
-        for asset in zips:
-            if needle in str(asset.get("name", "")).lower():
-                return asset
-    return zips[0]
+class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, code, msg, headers,
+                                        _allowed_hop(req.full_url, newurl))
 
 
-def _pick_checksum_asset(assets: list[dict]) -> dict | None:
-    for a in assets:
-        name = str(a.get("name", "")).lower()
-        if name in ("sha256sums.txt", "checksums.txt"):
-            return a
-    return None
+def _request(url: str, timeout: int = TIMEOUT, accept: str = "*/*", method: str = "GET"):
+    req = urllib.request.Request(validate_url(url), method=method, headers={
+        "Accept": accept, "User-Agent": f"qalam/{__version__}"})
+    resp = urllib.request.build_opener(_ReleaseRedirect()).open(req, timeout=timeout)
+    if resp.status != 200:
+        resp.close()
+        raise UpdateError("Release service did not return a complete response.")
+    return resp
+
+
+def _read_text(resp, limit: int) -> str:
+    body = resp.read(limit + 1)
+    if len(body) > limit:
+        raise UpdateError("Release metadata is unexpectedly large.")
+    return body.decode("utf-8")
+
+
+def _names(tag):
+    arch = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x86_64",
+            "amd64": "x86_64"}.get(platform.machine().lower())
+    return [f"Qalam-{tag}-macos-{a}.zip" for a in (arch, "universal", "universal2")] if arch else []
 
 
 def parse_checksums(text: str) -> dict[str, str]:
-    out: dict[str, str] = {}
+    out = {}
     for line in text.splitlines():
-        m = _SHA_LINE.match(line.strip())
-        if not m:
-            continue
-        digest, raw_name = m.group(1).lower(), Path(m.group(2).strip()).name
-        out[raw_name] = digest
+        m = _SHA_LINE.fullmatch(line.strip())
+        if m:
+            digest, name = m[1].lower(), m[2]
+            if name in out:
+                raise UpdateError("Ambiguous duplicate archive checksum.")
+            out[name] = digest
     return out
 
 
 def verify_sha256(file_path: Path, expected: str) -> bool:
-    h = hashlib.sha256()
     with file_path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest().lower() == expected.strip().lower()
+        return hashlib.file_digest(f, "sha256").hexdigest() == expected.lower()
 
 
-def _fetch_latest_via_redirect(timeout: int = TIMEOUT) -> ReleaseInfo | None:
-    """Zero-API-quota fallback when api.github.com returns HTTP 403/429."""
+def _info(tag, assets, notes=""):
+    if not isinstance(tag, str) or not _TAG.fullmatch(tag) or not isinstance(assets, list):
+        return None
+    prefix = f"{RELEASES}/download/{tag}/"
+    names = [a.get("name") for a in assets if isinstance(a, dict) and
+             isinstance(a.get("name"), str) and a.get("browser_download_url") == prefix + a["name"]]
+    name = next((n for n in _names(tag) if names.count(n) == 1), "")
+    sums = prefix + "SHA256SUMS.txt" if names.count("SHA256SUMS.txt") == 1 else ""
+    row = next((a for a in assets if isinstance(a, dict) and a.get("name") == name
+                and a.get("browser_download_url") == prefix + name), {})
+    digest = str(row.get("digest") or "").removeprefix("sha256:").lower()
+    return ReleaseInfo(tag[1:], tag, name, prefix + name if name else "", sums, str(notes or ""),
+                       digest if re.fullmatch(r"[a-f0-9]{64}", digest) else "")
+
+
+def _fetch_latest_via_redirect(timeout: int = TIMEOUT):
     try:
-        latest_page = f"{RELEASES}/latest"
-        validate_url(latest_page)
-        req = urllib.request.Request(latest_page, method="HEAD", headers={"User-Agent": f"qalam/{__version__}"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            final_url = resp.geturl()
-        if "/releases/tag/" not in final_url:
+        with _request(f"{RELEASES}/latest", timeout=timeout, method="HEAD") as resp:
+            page = resp.geturl()
+        tag = page.rsplit("/", 1)[-1]
+        if not _TAG.fullmatch(tag) or page != f"{RELEASES}/tag/{tag}":
             return None
-        tag = final_url.rsplit("/releases/tag/", 1)[-1].split("?")[0].strip("/")
-        version = tag.lstrip("vV")
-        if not version:
-            return None
-        sums_url = f"{RELEASES}/download/{tag}/SHA256SUMS.txt"
-        with _request(sums_url, timeout=timeout) as sresp:
-            if sresp.status != 200:
-                return None
-            sums_text = sresp.read().decode("utf-8", "replace")
-        assets = [
-            {"name": name, "browser_download_url": f"{RELEASES}/download/{tag}/{name}"}
-            for name in parse_checksums(sums_text)
-        ]
-        asset = _pick_macos_asset(assets) or {}
-        return ReleaseInfo(
-            version=version,
-            tag=tag,
-            asset_name=str(asset.get("name") or ""),
-            asset_url=str(asset.get("browser_download_url") or ""),
-            checksum_url=sums_url if asset else "",
-            notes="",
-        )
-    except (urllib.error.URLError, OSError, ValueError, UpdateError):
+        prefix = f"{RELEASES}/download/{tag}/"
+        with _request(prefix + "SHA256SUMS.txt", timeout=timeout) as resp:
+            manifest = parse_checksums(_read_text(resp, 65536))
+        return _info(tag, [{"name": n, "browser_download_url": prefix+n, "digest": manifest.get(n,"")}
+                           for n in [*manifest, "SHA256SUMS.txt"]])
+    except (OSError, ValueError, UpdateError):
         return None
 
 
 def fetch_latest_release(timeout: int = TIMEOUT) -> ReleaseInfo | None:
-    """Return latest GitHub release info, or None if unreachable."""
     try:
-        with _request(LATEST_API, timeout=timeout,
-                      accept="application/vnd.github+json") as resp:
-            if resp.status != 200:
-                return _fetch_latest_via_redirect(timeout)
-            payload = json.loads(resp.read().decode("utf-8", "replace"))
-    except (urllib.error.URLError, OSError, ValueError, UpdateError):
-        return _fetch_latest_via_redirect(timeout)
-    tag = str(payload.get("tag_name") or "").strip()
-    version = tag.lstrip("vV")
-    if not version:
+        with _request(LATEST_API, timeout=timeout, accept="application/vnd.github+json") as resp:
+            data = json.loads(_read_text(resp, 2 << 20))
+        if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
+            return None
+        return _info(data.get("tag_name"), data.get("assets", []), data.get("body"))
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429):
+            return _fetch_latest_via_redirect(timeout)
         return None
-    assets = payload.get("assets") or []
-    asset = _pick_macos_asset(assets) or {}
-    sums = _pick_checksum_asset(assets) or {}
-    return ReleaseInfo(
-        version=version,
-        tag=tag,
-        asset_name=str(asset.get("name") or ""),
-        asset_url=str(asset.get("browser_download_url") or ""),
-        checksum_url=str(sums.get("browser_download_url") or ""),
-        notes=str(payload.get("body") or ""),
-    )
+    except (OSError, ValueError, UpdateError):
+        return None
 
 
 def latest(timeout: int = TIMEOUT) -> str:
-    """The tag of the newest release, bare ('0.3.0'), or '' if unknown."""
     info = fetch_latest_release(timeout)
     return info.version if info else ""
 
 
 def newer_than_mine(timeout: int = TIMEOUT) -> str:
-    """The newer release's number, or '' when there is none or no answer."""
     found = latest(timeout)
-    return found if found and is_newer(found, __version__) else ""
-
-
-def current_app_bundle() -> Path | None:
-    """Return the enclosing ``.app`` bundle path if running as a packaged Mac app."""
-    exe = Path(sys.executable).resolve()
-    for parent in exe.parents:
-        if parent.suffix == ".app" and parent.is_dir():
-            return parent
-    return None
+    return found if is_newer(found, __version__) else ""
 
 
 def can_self_replace(app_bundle: Path | None = None) -> bool:
-    """True only when running inside a writable macOS .app bundle."""
-    bundle = app_bundle or current_app_bundle()
-    if bundle is None or sys.platform != "darwin":
-        return False
-    parent = bundle.parent
-    return parent.exists() and os.access(parent, os.W_OK)
+    # Current distribution is ad-hoc signed. A checksum supplied beside it
+    # verifies bytes, not a separately authenticated Developer ID or notarization.
+    return False
 
 
-def download_and_verify(
-    release: ReleaseInfo,
-    dest_dir: Path,
-    progress: Callable[[float, str], None] | None = None,
-) -> Path:
-    """Download release zip + SHA256SUMS.txt and fail closed on mismatch."""
-    if not release.asset_url or not release.asset_name:
-        raise UpdateError("No downloadable macOS archive found for this release.")
+def install_update(release: ReleaseInfo, progress=None) -> str:
+    raise UpdateError("Automatic replacement is disabled. Review the official release: " +
+                      release_page(release))
+
+
+def download_and_verify(release: ReleaseInfo, dest_dir: Path,
+                        progress: Callable[[float, str], None] | None = None) -> Path:
+    """Optional download-only helper. Never execute, unpack or overwrite anything."""
     if not release.checksum_url:
-        raise UpdateError(
-            "Release is missing SHA256SUMS.txt; refusing unverified install."
-        )
-    validate_url(release.asset_url)
-    validate_url(release.checksum_url)
+        raise UpdateError("Missing SHA256SUMS.txt.")
+    release_page(release)
+    prefix = f"{RELEASES}/download/{release.tag}/"
+    if (release.asset_name not in _names(release.tag) or
+            release.asset_url != prefix + release.asset_name or
+            release.checksum_url != prefix + "SHA256SUMS.txt"):
+        raise UpdateError("Unexpected release archive, architecture or checksum source.")
     dest_dir.mkdir(parents=True, exist_ok=True)
-
-    if progress:
-        progress(0.05, "Verifying release checksum list…")
-    with _request(release.checksum_url, timeout=30) as resp:
-        sums_text = resp.read().decode("utf-8", "replace")
-    checksums = parse_checksums(sums_text)
-    expected = checksums.get(release.asset_name)
-    if not expected:
-        raise UpdateError(
-            f"SHA256SUMS.txt does not list {release.asset_name}; update cancelled."
-        )
-
     archive = dest_dir / release.asset_name
+    if os.path.lexists(archive):
+        raise UpdateError("Archive already exists; choose an empty destination.")
     if progress:
-        progress(0.15, f"Downloading {release.asset_name}…")
-    with _request(release.asset_url, timeout=180) as resp:
-        total = int(resp.headers.get("Content-Length") or 0)
-        done = 0
-        with archive.open("wb") as out:
-            while True:
-                chunk = resp.read(1 << 16)
-                if not chunk:
-                    break
-                out.write(chunk)
-                done += len(chunk)
-                if progress and total:
-                    frac = 0.15 + 0.70 * min(1.0, done / total)
-                    progress(frac, f"Downloading {release.asset_name}…")
-
-    if progress:
-        progress(0.88, "Checking SHA-256 signature…")
-    if not verify_sha256(archive, expected):
-        raise UpdateError("SHA-256 mismatch! Refusing to install corrupted archive.")
+        progress(0.05, "Reading release checksums…")
+    with _request(release.checksum_url, timeout=30) as resp:
+        expected = parse_checksums(_read_text(resp, 65536)).get(release.asset_name)
+    if not expected or expected != release.asset_sha256:
+        raise UpdateError("Checksum unavailable or changed since review; check the release again.")
+    with tempfile.TemporaryDirectory(prefix=".qalam-download-", dir=dest_dir) as work:
+        part = Path(work) / "download"
+        h = hashlib.sha256()
+        with _request(release.asset_url, timeout=180) as resp, part.open("xb") as out:
+            raw = resp.headers.get("Content-Length")
+            if raw is not None and (not raw.isdecimal() or not 0 < int(raw) <= MAX_ARCHIVE):
+                raise UpdateError("Invalid archive length.")
+            expected_size = int(raw) if raw is not None else None
+            size = 0
+            for chunk in iter(lambda: resp.read(1 << 16), b""):
+                size += len(chunk)
+                if size > MAX_ARCHIVE or (expected_size is not None and size > expected_size):
+                    raise UpdateError("Archive exceeded expected size.")
+                h.update(chunk); out.write(chunk)
+                if progress and expected_size:
+                    progress(0.15 + 0.7 * size / expected_size, "Downloading release archive…")
+        if not size or (expected_size is not None and size != expected_size) or h.hexdigest() != expected:
+            raise UpdateError("Incomplete download or SHA-256 mismatch; nothing saved.")
+        try:
+            os.link(part, archive)
+        except FileExistsError as e:
+            raise UpdateError("Archive already exists; original was preserved.") from e
     return archive
-
-
-def build_swap_script(old_app: Path, new_app: Path, pid: int, trash_dir: Path) -> str:
-    """Build a detached atomic swap script with rollback and relaunch."""
-    return "\n".join([
-        "#!/bin/sh",
-        "set -eu",
-        f"OLD={shlex.quote(str(old_app))}",
-        f"NEW={shlex.quote(str(new_app))}",
-        f"TRASH={shlex.quote(str(trash_dir))}",
-        f"PID={int(pid)}",
-        'mkdir -p "$TRASH"',
-        'while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done',
-        'BACKUP="$TRASH/$(basename "$OLD") (backup $(date +%Y%m%d-%H%M%S))"',
-        'xattr -dr com.apple.quarantine "$NEW" 2>/dev/null || true',
-        'mv "$OLD" "$BACKUP"',
-        'if ! mv "$NEW" "$OLD"; then',
-        '  mv "$BACKUP" "$OLD"',
-        '  exit 1',
-        'fi',
-        'open -n "$OLD" || true',
-    ]) + "\n"
-
-
-def install_update(
-    release: ReleaseInfo,
-    progress: Callable[[float, str], None] | None = None,
-) -> str:
-    """Download, verify, atomically replace the running .app, and relaunch."""
-    bundle = current_app_bundle()
-    if bundle is None:
-        raise UpdateError(
-            "Running from source — update with git pull or run the installer."
-        )
-    if not can_self_replace(bundle):
-        raise UpdateError(
-            f"Folder {bundle.parent} is read-only. Move Qalam.app to Applications first."
-        )
-
-    work = Path(tempfile.mkdtemp(prefix="qalam-update-"))
-    archive = download_and_verify(release, work, progress=progress)
-
-    if progress:
-        progress(0.92, "Extracting update…")
-    extracted = work / "extracted"
-    extracted.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["ditto", "-x", "-k", str(archive), str(extracted)],
-        check=True,
-    )
-    apps = sorted(extracted.rglob("*.app"))
-    if not apps:
-        raise UpdateError("Update archive did not contain a .app bundle.")
-    new_app = apps[0]
-    macos_bin = new_app / "Contents" / "MacOS"
-    if not macos_bin.is_dir() or not any(macos_bin.iterdir()):
-        raise UpdateError("Extracted app bundle is missing its executable.")
-
-    staged = bundle.parent / f".{bundle.name}.staging-{os.getpid()}"
-    subprocess.run(["ditto", str(new_app), str(staged)], check=True)
-
-    script_path = work / "apply-update.sh"
-    script_path.write_text(
-        build_swap_script(bundle, staged, os.getpid(), Path.home() / ".Trash"),
-        encoding="utf-8",
-    )
-    os.chmod(script_path, 0o700)
-
-    if progress:
-        progress(0.98, "Restarting into updated Qalam…")
-    subprocess.Popen(
-        ["/bin/sh", str(script_path)],
-        start_new_session=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return release.version

@@ -119,7 +119,11 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
 
     if args.status:
-        return print_status()
+        try:
+            return print_status()
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Cannot inspect Qalam storage: {exc}", file=sys.stderr)
+            return 1
 
     if args.tail_log:
         content = paths.tail_log(80)
@@ -129,18 +133,26 @@ def main(argv=None) -> int:
     if args.download_models:
         def dl_prog(frac: float, msg: str):
             print(f"\r  {frac * 100:3.0f}%  {msg}", end="", file=sys.stderr, flush=True)
-        dest = ketab_engine.ensure_models(progress=dl_prog)
+        try:
+            dest = ketab_engine.ensure_models(progress=dl_prog)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"\nModel download stopped: {exc}", file=sys.stderr)
+            return 1
         print(f"\nReady: {dest}")
         return 0
 
     if args.uninstall_data:
-        moved = paths.clear_app_data(
-            include_legacy=True,
-            include_app=args.include_app,
-            dry_run=args.dry_run,
-        )
+        try:
+            moved = paths.clear_app_data(
+                include_legacy=True,
+                include_app=args.include_app,
+                dry_run=args.dry_run,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Cleanup stopped: {exc}", file=sys.stderr)
+            return 1
         if not moved:
-            print("Nothing to remove — Qalam left zero data on disk.")
+            print("No recognized Qalam entries to remove; unrecognized files are left untouched.")
             return 0
         for src, dst in moved:
             if args.dry_run:

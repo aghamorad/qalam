@@ -61,10 +61,10 @@ def test_paths_single_root_and_trash_uninstall(monkeypatch, tmp_path):
     assert rep["total_bytes"] > 0
 
     dry = paths.clear_app_data(include_legacy=False, dry_run=True)
-    assert len(dry) == 1 and data.exists()
+    assert {item.name for item, _ in dry} == {'settings.json', 'logs'} and data.exists()
 
     moved = paths.clear_app_data(include_legacy=False, dry_run=False)
-    assert len(moved) == 1
+    assert {item.name for item, _ in moved} == {'settings.json', 'logs'}
     assert not data.exists()
     assert fake_trash.exists() and list(fake_trash.iterdir())
 
@@ -95,10 +95,11 @@ def test_updater_fail_closed_security(tmp_path):
     with pytest.raises(updates.UpdateError, match="SHA256SUMS.txt"):
         updates.download_and_verify(missing_sums, tmp_path / "dl")
 
-    script = updates.build_swap_script(Path("/Applications/Qalam.app"), Path("/tmp/new.app"), 123, tmp_path / ".Trash")
-    assert "mv \"$BACKUP\" \"$OLD\"" in script
-    assert "com.apple.quarantine" in script
-    assert "rm " not in script
+    # The current distribution lacks a trusted Developer ID. Do not silently
+    # clear Gatekeeper quarantine or schedule an unsigned live bundle swap.
+    assert not updates.can_self_replace(tmp_path / "Qalam.app")
+    with pytest.raises(updates.UpdateError, match="Automatic replacement is disabled"):
+        updates.install_update(missing_sums)
 
 
 def test_markdown_and_rtl_docx_exporters(tmp_path):

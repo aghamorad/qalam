@@ -17,9 +17,9 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
+import plistlib
+import tempfile
 import sys
-from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -64,21 +64,39 @@ def settings_path() -> Path:
 
 
 def _dir_size(path: Path) -> int:
-    if not path.exists():
+    """Regular-file byte totals. A symlink does not own its target's bytes."""
+    if path.is_symlink() or not path.exists():
         return 0
-    if path.is_file() or path.is_symlink():
+    if path.is_file():
         try:
             return path.stat().st_size
         except OSError:
             return 0
     total = 0
-    for root, _, files in os.walk(path):
+    for root, dirs, files in os.walk(path, followlinks=False):
+        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
         for name in files:
             try:
-                total += (Path(root) / name).stat().st_size
+                item = Path(root) / name
+                if not item.is_symlink() and item.is_file():
+                    total += item.stat().st_size
             except OSError:
                 pass
     return total
+
+
+def assert_owned_path(item: Path, root: Path | None = None) -> None:
+    """Do not follow aliases for application storage and cleanup."""
+    root = app_data_dir() if root is None else root
+    if not root.is_absolute() or ".." in root.parts or not item.is_relative_to(root):
+        raise ValueError("Invalid Qalam storage location.")
+    # macOS has three root-owned conventional /private aliases. Reject other
+    # symbolic ancestors, including a symlink ABOVE an overridden data root.
+    darwin_alias = {"/tmp": "/private/tmp", "/var": "/private/var", "/etc": "/private/etc"}
+    for node in (item, *item.parents):
+        if node.is_symlink() and not (sys.platform == "darwin" and
+                darwin_alias.get(str(node)) == str(node.resolve())):
+            raise ValueError("Qalam storage points through a symbolic link; nothing changed.")
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -105,67 +123,100 @@ def legacy_paths() -> list[Path]:
     ]
 
 
+SYSTEM_APPLICATIONS = Path("/Applications")
+
+
+def _installed_apps() -> list[Path]:
+    if sys.platform != "darwin":
+        return []
+    found = []
+    for base in (SYSTEM_APPLICATIONS, Path.home() / "Applications"):
+        bundle = base / "Qalam.app"
+        info = bundle / "Contents" / "Info.plist"
+        try:
+            assert_owned_path(info, base)
+            if info.is_file() and info.stat().st_size <= 1024 * 1024:
+                with info.open("rb") as fp:
+                    pl = plistlib.load(fp)
+                if (pl.get("CFBundleIdentifier") == BUNDLE_ID and
+                        pl.get("CFBundleExecutable") == "Qalam"):
+                    found.append(bundle)
+        except (OSError, ValueError, plistlib.InvalidFileException, AttributeError):
+            continue
+    return found
+
+
+def _check_data_cleanup() -> None:
+    data = app_data_dir()
+    assert_owned_path(data)
+    if (data.name.lower() not in ("qalam", "qalam-data") or data == Path.home() or
+            data in Path.home().parents or data.parent == Path(data.anchor)):
+        raise ValueError("Not a dedicated Qalam data directory; refusing cleanup.")
+
+
 def uninstall_paths(include_app: bool = False) -> list[Path]:
-    """Every path Qalam owns, for dry-run inspection and clean removal."""
-    items = [app_data_dir(), *legacy_paths()]
-    if include_app and sys.platform == "darwin":
-        items.extend([
-            Path("/Applications/Qalam.app"),
-            Path.home() / "Applications" / "Qalam.app",
-        ])
-    return items
+    """Only known Qalam runtime entries, never the entire chosen container."""
+    _check_data_cleanup()
+    items = [settings_path(), logs_dir(), cache_dir(), ketab_model_dir(), *legacy_paths()]
+    return items + (_installed_apps() if include_app else [])
 
 
 def move_to_trash(target: Path) -> Path | None:
-    """Move a file or directory to ~/.Trash with a collision-safe name."""
-    if not target.exists() and not target.is_symlink():
+    if not os.path.lexists(target):
         return None
-    trash = Path.home() / ".Trash"
-    trash.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    dest = trash / f"{target.name} (Qalam {stamp})"
-    counter = 1
-    while dest.exists():
-        counter += 1
-        dest = trash / f"{target.name} (Qalam {stamp}-{counter})"
-    shutil.move(str(target), str(dest))
+    home = Path.home()
+    trash = home / ".Trash"
+    assert_owned_path(trash, home)
+    trash.mkdir(mode=0o700, exist_ok=True)
+    # Private unique container; never replace an earlier backup or fall back
+    # to recursive copy-and-delete across volumes.
+    slot = Path(tempfile.mkdtemp(prefix="Qalam - ", dir=trash))
+    dest = slot / target.name
+    receipt = slot / "Restore location.json"
+    try:
+        receipt.write_text(json.dumps({"original": str(target), "item": target.name},
+                                      ensure_ascii=False) + "\n", encoding="utf-8")
+        target.rename(dest)
+    except OSError:
+        receipt.unlink(missing_ok=True)
+        slot.rmdir()
+        raise
     return dest
 
 
 def clear_model_cache() -> Path | None:
-    """Move downloaded OCR models to ~/.Trash (never deletes permanently)."""
+    _check_data_cleanup()
+    assert_owned_path(ketab_model_dir())
     return move_to_trash(ketab_model_dir())
 
 
 def clear_app_data(include_legacy: bool = True, include_app: bool = False,
                    dry_run: bool = False) -> list[tuple[Path, Path | None]]:
-    """Move Qalam's runtime data (and optionally legacy/app bundle) to Trash.
-
-    Returns a list of ``(original_path, trashed_path_or_None)`` for every path
-    that existed on disk.
-    """
-    candidates = [app_data_dir()]
+    """Preview or trash managed entries only. Unrecognized neighbors stay put."""
+    _check_data_cleanup()
+    data = app_data_dir()
+    entries = [settings_path(), logs_dir(), cache_dir(), ketab_model_dir()]
     if include_legacy:
-        candidates.extend(legacy_paths())
-    if include_app and sys.platform == "darwin":
-        candidates.extend([
-            Path("/Applications/Qalam.app"),
-            Path.home() / "Applications" / "Qalam.app",
-        ])
-    seen: set[Path] = set()
-    moved: list[tuple[Path, Path | None]] = []
-    for item in candidates:
-        resolved = item
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        if not item.exists() and not item.is_symlink():
-            continue
-        if dry_run:
-            moved.append((item, None))
-        else:
-            moved.append((item, move_to_trash(item)))
-    return moved
+        entries.extend(legacy_paths())
+    if include_app:
+        entries.extend(_installed_apps())
+    reviewed = []
+    for item in dict.fromkeys(entries):
+        if item.is_relative_to(data):
+            assert_owned_path(item, data)
+        elif item.is_relative_to(Path.home()):
+            assert_owned_path(item, Path.home())
+        if os.path.lexists(item):
+            reviewed.append(item)
+    result = [(item, None if dry_run else move_to_trash(item)) for item in reviewed]
+    if not dry_run:
+        # rmdir cannot consume a neighbor, even if it appeared after preview.
+        for empty in (models_dir(), data):
+            try:
+                empty.rmdir()
+            except OSError:
+                pass
+    return result
 
 
 def storage_report() -> dict[str, Any]:
@@ -176,11 +227,13 @@ def storage_report() -> dict[str, Any]:
     c_dir = cache_dir()
     s_file = settings_path()
 
+    for target in (m_dir, l_dir, c_dir, s_file):
+        assert_owned_path(target, data)
     models_bytes = _dir_size(m_dir)
     logs_bytes = _dir_size(l_dir)
     cache_bytes = _dir_size(c_dir)
     settings_bytes = _dir_size(s_file)
-    total_bytes = models_bytes + logs_bytes + cache_bytes + settings_bytes
+    total_bytes = _dir_size(data)
 
     leftovers = [str(p) for p in legacy_paths() if p.exists() or p.is_symlink()]
     return {
@@ -212,6 +265,16 @@ def get_logger(name: str = "qalam") -> logging.Logger:
     """
     logger = logging.getLogger(name)
     target = log_file()
+    try:
+        assert_owned_path(target)
+    except ValueError:
+        # Never retain an old file handler when later configuration is unsafe.
+        for h in list(logger.handlers):
+            if isinstance(h, RotatingFileHandler):
+                h.close()
+                logger.removeHandler(h)
+        logger.propagate = False
+        return logger
     # Rebind handler if QALAM_DATA_DIR changed during tests.
     current_paths = {
         Path(h.baseFilename)
@@ -245,11 +308,12 @@ def get_logger(name: str = "qalam") -> logging.Logger:
 def tail_log(lines: int = 80) -> str:
     """Return the last ``lines`` lines of Qalam's log, or empty string."""
     target = log_file()
-    if not target.is_file():
-        return ""
     try:
+        assert_owned_path(target)
+        if not target.is_file():
+            return ""
         content = target.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    except (OSError,ValueError):
         return ""
     return "\n".join(content[-max(1, lines):])
 
@@ -263,10 +327,12 @@ class JsonSettings:
 
     def __init__(self, path: Path | None = None):
         self.path = Path(path) if path is not None else settings_path()
+        self._root = self.path.parent if path is not None else app_data_dir()
         self._data: dict[str, Any] = {}
         self.reload()
 
     def reload(self) -> None:
+        assert_owned_path(self.path, self._root)
         if not self.path.is_file():
             self._data = {}
             return
@@ -284,13 +350,9 @@ class JsonSettings:
         self.sync()
 
     def sync(self) -> None:
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".json.tmp")
-            tmp.write_text(
-                json.dumps(self._data, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+        assert_owned_path(self.path, self._root)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".qalam-settings-", dir=self.path.parent) as work:
+            tmp = Path(work) / "settings.json"
+            tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             tmp.replace(self.path)
-        except OSError:
-            pass

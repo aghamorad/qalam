@@ -44,6 +44,20 @@ To inspect or uninstall cleanly (moves items safely to `~/.Trash`, never `rm`):
 - In-app: click **Storage & Logs** → **Move Models to Trash** or **Remove All App Data…**
 - Terminal: `./tools/uninstall.sh --dry-run` then `./tools/uninstall.sh` (add `--app-too` to also move `/Applications/Qalam.app` to Trash)
 
+## Models and updates
+
+Model installation is explicit. Qalam downloads eight public model files from a
+fixed upstream revision, without a Hugging Face account, verifies each against
+its pinned blob digest and resumes missing files on the next attempt. Storage
+shows verified model counts; the total also includes unrecognized files in the
+data directory. Removing data leaves unrelated neighboring files alone.
+
+A new version opens its exact official GitHub release page when you choose it;
+Qalam will not quit, strip macOS quarantine or silently overwrite the installed
+app. A release must have a verified signing team and pass Gatekeeper and notarization
+before this project's private candidate can be staged as a release draft.
+No publisher signing or notarization is implied for older downloads.
+
 ## Development & Verification
 ```bash
 .venv/bin/pytest

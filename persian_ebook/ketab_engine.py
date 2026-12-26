@@ -20,6 +20,11 @@ local benchmarking:
 from __future__ import annotations
 
 import re
+import hashlib
+import os
+import urllib.parse
+import urllib.request
+from functools import lru_cache
 import shutil
 import tempfile
 from collections import Counter
@@ -33,6 +38,21 @@ from .structure import Block, Structure
 
 KETAB_REPO_ID = "iw4p/ketab-ocr"
 KETAB_REVISION = "v1.8.1"
+
+# Upstream revision and Git/LFS blob IDs from the v1.8.1 download receipts.
+# The 40-character config ID is a Git blob ID; ONNX assets use SHA-256.
+MODEL_COMMIT = "0ba393d07de65852f465f76abdf794e17837456a"
+MODEL_ETAGS = {
+    "config.json": "90b2e9da34b34bdd38f8ab3de36602a237ed5034",
+    "models/v10.onnx": "98208e30cc78d10baa4db833f6152904b70ff36d9690fb96dc310ae23e15d144",
+    "models/v7.onnx": "322291160d4137ac84399aef269410b11c4aa2afb4169f44c7ed7e3ab5415188",
+    "book/lines.onnx": "6e58ad7b36ebe196f8dfabc26bb5a47e2dde247d8aba0c084149a00ef67af85e",
+    "book/layout.onnx": "64adb853ad237a360abba97dbebd40e57e6074368c1ad6673b11430e9d0a565d",
+    "book/couplets.onnx": "dde9a28ca81d40702cce02293f76321425727a976eb74cddb74b15693f649139",
+    "book/english.onnx": "4fe33db7096d5f684c4432f857f395c82a6cdfae783bee493aff207ee1e888fb",
+    "book/tables.onnx": "d57a942af6a2f57d6a4a0372573c696a2379bf5857c45e2ac69993f3b334514b",
+}
+_MAX_MODEL_BYTES = 256 << 20
 
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 
@@ -181,6 +201,37 @@ def model_dir() -> Path:
     return paths.ketab_model_dir()
 
 
+@lru_cache(maxsize=64)
+def _blob_matches(p: Path, expected: str, identity: tuple[int, ...]) -> bool:
+    # Metadata is part of the cache key only; first validation is a full hash.
+    alg = "sha1" if len(expected) == 40 else "sha256"
+    with p.open("rb") as f:
+        stat = os.fstat(f.fileno())
+        if _file_key(stat) != identity:
+            return False
+        h = hashlib.new(alg)
+        if alg == "sha1":
+            h.update(f"blob {stat.st_size}\0".encode("ascii"))
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+        return _file_key(os.fstat(f.fileno())) == identity and h.hexdigest() == expected
+
+
+def _file_key(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns
+
+
+def _model_matches(p: Path, rel: str) -> bool:
+    paths.assert_owned_path(p)
+    try:
+        if not p.is_file():
+            return False
+        st = p.stat()
+        return 0 < st.st_size <= _MAX_MODEL_BYTES and _blob_matches(p, MODEL_ETAGS[rel], _file_key(st))
+    except (OSError, KeyError):
+        return False
+
+
 def models_status() -> dict:
     """Return exact per-file install state and byte totals for Ketab OCR."""
     root = model_dir()
@@ -189,7 +240,7 @@ def models_status() -> dict:
     total_bytes = 0
     for rel, label in MODEL_FILES:
         p = root / rel
-        exists = p.is_file() and p.stat().st_size > 0
+        exists = _model_matches(p, rel)
         size = p.stat().st_size if exists else 0
         if exists:
             present += 1
@@ -224,37 +275,86 @@ def is_available() -> bool:
         return False
 
 
+def require_models() -> Path:
+    """Conversion never initiates a network request or uses unchecked models."""
+    if not models_status()["ready"]:
+        raise RuntimeError("OCR models are missing or damaged. Use Storage & Logs → "
+                           "Download OCR Models or run qalam --download-models.")
+    return model_dir()
+
+
+class _ModelRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        host = parsed.hostname or ""
+        if (parsed.scheme != "https" or parsed.netloc != host or not (
+                host in {"huggingface.co", "hf.co"} or
+                host.endswith(".hf.co") or host.endswith(".huggingface.co"))):
+            raise RuntimeError("Unexpected OCR model download host.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_model(rel: str, output: Path) -> None:
+    # Public immutable URL; deliberately no Hub token, implicit account, Xet
+    # cache, credentials in logs, or downloads to the system-wide HF cache.
+    if rel not in MODEL_ETAGS:
+        raise RuntimeError("Unknown OCR model.")
+    url = f"https://huggingface.co/{KETAB_REPO_ID}/resolve/{MODEL_COMMIT}/{rel}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Qalam-OCR"})
+    with urllib.request.build_opener(_ModelRedirect()).open(req, timeout=60) as resp:
+        if resp.status != 200:
+            raise RuntimeError("Model server did not return a complete file.")
+        length = resp.headers.get("Content-Length")
+        if length is not None and (not length.isdecimal() or not 0 < int(length) <= _MAX_MODEL_BYTES):
+            raise RuntimeError("Invalid model size.")
+        size = 0
+        with output.open("xb") as out:
+            for chunk in iter(lambda: resp.read(1 << 18), b""):
+                size += len(chunk)
+                if size > _MAX_MODEL_BYTES:
+                    raise RuntimeError("Model exceeded its size limit.")
+                out.write(chunk)
+        if length is not None and size != int(length):
+            raise RuntimeError("Interrupted OCR model download.")
+
+
 def ensure_models(progress: Callable[[float, str], None] | None = None) -> Path:
-    """Download any missing Ketab OCR ONNX files straight into App Support."""
-    from huggingface_hub import hf_hub_download
-
+    """Explicit acquisition only: authenticate each blob before atomic promotion."""
     root = model_dir()
+    paths.assert_owned_path(root)
     root.mkdir(parents=True, exist_ok=True)
-    missing = [
-        (rel, label) for rel, label in MODEL_FILES
-        if not ((root / rel).is_file() and (root / rel).stat().st_size > 0)
-    ]
-    if not missing:
-        return root
-
-    total = len(missing)
+    # Do not silently overwrite an existing corrupt or customized file. A
+    # user can explicitly move their old model folder to Trash first.
+    missing = []
+    for rel, label in MODEL_FILES:
+        target = root / rel
+        if _model_matches(target, rel):
+            continue
+        if os.path.lexists(target):
+            raise RuntimeError(f"Existing OCR model does not match the reviewed release: {rel}. "
+                               "Nothing replaced. Move Models to Trash, then download again.")
+        missing.append((rel, label))
     for idx, (rel, label) in enumerate(missing):
         if progress:
-            progress(idx / total, f"Downloading OCR model: {label} ({idx + 1}/{total})…")
+            progress(idx / len(missing), f"Downloading OCR model: {label} ({idx + 1}/{len(missing)})…")
         target = root / rel
+        paths.assert_owned_path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
-        hf_hub_download(
-            repo_id=KETAB_REPO_ID,
-            filename=rel,
-            revision=KETAB_REVISION,
-            local_dir=str(root),
-        )
-        if not target.is_file() or target.stat().st_size == 0:
-            raise RuntimeError(f"Failed to download OCR model file: {rel}")
-
+        with tempfile.TemporaryDirectory(prefix=".qalam-model-", dir=root) as work:
+            part = Path(work) / "download"
+            _download_model(rel, part)
+            if not _model_matches(part, rel):
+                raise RuntimeError(f"OCR model checksum mismatch: {rel}. Nothing replaced.")
+            paths.assert_owned_path(target)
+            try:
+                os.link(part, target)
+            except FileExistsError:
+                if not _model_matches(target, rel):
+                    raise RuntimeError(f"OCR model changed during download: {rel}. Nothing replaced.")
+    verified = require_models()
     if progress:
-        progress(1.0, "OCR models ready")
-    return root
+        progress(1., "OCR models verified and ready")
+    return verified
 
 
 def _norm_text(text: str, opts: NormalizeOptions, is_dialogue_start: bool = False) -> str:
@@ -698,11 +798,29 @@ def copy_assets_beside(asset_bytes: dict[str, bytes], target_dir: Path) -> None:
         dest.write_bytes(data)
 
 
+# Only directories acquired by this process may be disposed. Keep device and
+# inode with the original path so a renamed/replaced directory is not selected.
+_work_dirs: dict[Path, tuple[int,int]] = {}
+
+
 def cleanup_temp(path: Path) -> None:
-    shutil.rmtree(path, ignore_errors=True)
+    key = _work_dirs.pop(path, None)
+    if key is None:
+        raise ValueError("Not a temporary conversion owned by this process.")
+    paths.assert_owned_path(path)
+    if not path.exists():
+        return
+    stat = path.stat()
+    if (stat.st_dev, stat.st_ino) != key:
+        raise ValueError("Temporary directory changed; retained for review.")
+    shutil.rmtree(path)
 
 
 def make_work_dir() -> Path:
     base = paths.cache_dir()
+    paths.assert_owned_path(base)
     base.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix="run-", dir=str(base)))
+    created = Path(tempfile.mkdtemp(prefix="run-", dir=str(base)))
+    stat = created.stat()
+    _work_dirs[created] = (stat.st_dev, stat.st_ino)
+    return created
