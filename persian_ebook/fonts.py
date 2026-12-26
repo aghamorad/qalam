@@ -12,7 +12,9 @@ license text embedded in the actual font file; family names alone are not enough
 evidence to make a licensing claim.
 """
 
+import logging
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -108,39 +110,47 @@ def _sfnt_paths() -> list[Path]:
     return sorted(out)
 
 
-def _cmap_stats(path: Path) -> tuple[int, int]:
-    """(Arabic codepoints covered, Persian-specific letters covered).
+@contextmanager
+def _open_faces(path: Path):
+    """Close both fonts and collection file handles on every exit path."""
+    from fontTools.ttLib import TTCollection, TTFont
+    if path.suffix.lower() == ".ttc":
+        collection = TTCollection(str(path), lazy=True)
+        try:
+            yield collection.fonts
+        finally:
+            collection.close()
+    else:
+        font = TTFont(str(path), lazy=True, fontNumber=0)
+        try:
+            yield [font]
+        finally:
+            font.close()
 
-    fontTools is chatty about malformed 'post' tables in these old font files;
-    the warnings are noise here, since a broken post table does not affect the
-    cmap being read.
-    """
+
+def _cmap_stats(path: Path) -> tuple[int, int]:
+    """(Arabic codepoints covered, Persian-specific letters covered)."""
+    # Only track relevant Arabic codepoints, rather than unioning all Unicode
+    # mappings from a potentially enormous CJK/system fallback cmap.
+    arabic = {cp for lo, hi in ARABIC_RANGES for cp in range(lo, hi + 1)}
+    probe = {ord(ch) for ch in PERSIAN_PROBE}
+    target = arabic | probe
+    best = (0, 0)
     try:
-        import logging
-        from fontTools.ttLib import TTCollection, TTFont
-        logging.getLogger("fontTools").setLevel(logging.ERROR)
-    except ImportError:
-        return 0, 0
-    try:
-        if path.suffix.lower() == ".ttc":
-            fonts = list(TTCollection(str(path), lazy=True).fonts)
-        else:
-            fonts = [TTFont(str(path), lazy=True, fontNumber=0)]
+        with _open_faces(path) as faces:
+            for f in faces:
+                try:
+                    covered = set()
+                    for table in f["cmap"].tables:
+                        cmap = table.cmap
+                        covered.update(cp for cp in target if cp in cmap)
+                except Exception:
+                    continue
+                score = (len(probe & covered), len(arabic & covered))
+                if score > best:
+                    best = score
     except Exception:
         return 0, 0
-    best = (0, 0)
-    for f in fonts:
-        try:
-            cmap = set()
-            for t in f["cmap"].tables:
-                cmap |= set(t.cmap.keys())
-        except Exception:
-            continue
-        n = sum(1 for lo, hi in ARABIC_RANGES for cp in range(lo, hi + 1)
-                if cp in cmap)
-        probe = sum(1 for ch in PERSIAN_PROBE if ord(ch) in cmap)
-        if (probe, n) > best:
-            best = (probe, n)
     return best[1], best[0]
 
 
@@ -150,29 +160,21 @@ def arabic_coverage(path: Path) -> int:
 
 
 def family_name(path: Path) -> str:
-    """The family as the font itself names it, not as the file is called -
-    files in a font book are frequently renamed and the CSS name has to match
-    what is inside the file for a reader to pick it up."""
+    """The family as the font itself names it, not as the file is called."""
     try:
-        from fontTools.ttLib import TTFont, TTCollection
-    except ImportError:
-        return path.stem
-    try:
-        f = (list(TTCollection(str(path), lazy=True).fonts)[0]
-             if path.suffix.lower() == ".ttc"
-             else TTFont(str(path), lazy=True, fontNumber=0))
-        for rec in f["name"].names:
-            if rec.nameID in (16, 1):
-                try:
-                    v = rec.toUnicode().strip()
-                except Exception:
-                    continue
-                if v:
-                    return v
+        with _open_faces(path) as faces:
+            if faces:
+                for rec in faces[0]["name"].names:
+                    if rec.nameID in (16, 1):
+                        try:
+                            value = rec.toUnicode().strip()
+                        except Exception:
+                            continue
+                        if value:
+                            return value
     except Exception:
         pass
     return path.stem
-
 
 
 def _license_allows_redistribution(path: Path) -> bool:
@@ -190,32 +192,23 @@ def _license_allows_redistribution(path: Path) -> bool:
         pass
 
     try:
-        from fontTools.ttLib import TTCollection, TTFont
-        if path.suffix.lower() == ".ttc":
-            fonts = list(TTCollection(str(path), lazy=True).fonts)
-        else:
-            fonts = [TTFont(str(path), lazy=True, fontNumber=0)]
+        with _open_faces(path) as faces:
+            if not faces:
+                return False
+            for font in faces:
+                records = []
+                for rec in font["name"].names:
+                    if rec.nameID not in (13, 14):
+                        continue
+                    try:
+                        records.append(rec.toUnicode().strip().lower())
+                    except Exception:
+                        continue
+                evidence = " ".join(records)
+                if not evidence or not any(marker in evidence for marker in OPEN_LICENSE_MARKERS):
+                    return False
     except Exception:
         return False
-
-    if not fonts:
-        return False
-
-    for font in fonts:
-        try:
-            records = []
-            for rec in font["name"].names:
-                if rec.nameID not in (13, 14):
-                    continue
-                try:
-                    records.append(rec.toUnicode().strip().lower())
-                except Exception:
-                    continue
-            evidence = " ".join(records)
-        except Exception:
-            return False
-        if not evidence or not any(marker in evidence for marker in OPEN_LICENSE_MARKERS):
-            return False
     return True
 
 
@@ -241,15 +234,17 @@ def discover() -> list[FontChoice]:
     that its license allows redistribution, then how completely the face covers
     the language.
     """
+    # Preserve the existing quiet fontTools scanner policy: old post tables
+    # are noisy, but do not invalidate coverage or license checks.
+    logging.getLogger("fontTools").setLevel(logging.ERROR)
     cache: dict = {}
     by_family: dict[str, list[Path]] = {}
     for p in _sfnt_paths():
-        if _stats(p, cache)[0] < MIN_ARABIC_COVERAGE:
-            continue
         fam = family_name(p)
-        # Dot-prefixed families are macOS internals (.LastResort, .SF Arabic);
-        # .LastResort in particular covers every block and would rank first.
+        # Reject internal fallback families before loading their enormous cmaps.
         if not fam or fam.startswith("."):
+            continue
+        if _stats(p, cache)[0] < MIN_ARABIC_COVERAGE:
             continue
         by_family.setdefault(fam, []).append(p)
 
