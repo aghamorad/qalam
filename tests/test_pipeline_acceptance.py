@@ -273,3 +273,37 @@ def test_short_native_folio_on_a_page_image_still_requires_ocr(tmp_path, monkeyp
     monkeypatch.setattr(k, 'run_ketab_ocr', mark)
     with pytest.raises(NeedsOCR):
         c.convert(src, output_format='md')
+
+def test_sparse_book_never_discards_every_indexed_leaf_as_furniture(tmp_path):
+    import pypdfium2 as pdfium
+    phrases=[f"Folio {i:04d} / A true indexed text leaf kept in the source book unchanged."
+             for i in range(1,321)]
+    src=document(tmp_path/'sparse-book.pdf',phrases)
+    original=hashlib.sha256(src.read_bytes()).digest()
+    result=c.convert(src,tmp_path/'sparse-out',output_format='md,pdf',ocr_engine='none')
+    assert result.pages_read==result.pages_total==320
+    text=result.md_path.read_text()
+    assert all(f'Folio {i:04d}' in text for i in range(1,321))
+    assert hashlib.sha256(result.searchable_pdf_path.read_bytes()).digest()==original
+    excerpt=c.convert(src,tmp_path/'excerpt.pdf',max_pages=12,output_format='pdf',ocr_engine='none')
+    with pdfium.PdfDocument(excerpt.searchable_pdf_path) as f:
+        assert len(f)==12
+        assert all(f'Folio {i:04d}' in pg.get_textpage().get_text_bounded()
+                   for i,pg in enumerate(f,1))
+
+def test_real_running_head_does_not_remove_its_words_from_body_text():
+    from persian_ebook.extract import Document, Line, Page
+    from persian_ebook.structure import build
+
+    header = "عنوان تکراری"
+    pages = []
+    for i in range(6):
+        lines = []
+        for j, (text, y) in enumerate(((header, 12), (header, 200),
+                                       (f"متن اصلی این برگ شماره {i} است.", 230))):
+            box = (100., y, 400., y + 15)
+            lines.append(Line([Span(text, 14., 'Sans', 0, box)], i, j, box, 500., 700.))
+        pages.append(Page(i, 500., 700., lines))
+    st = build(Document(Path("fixture.pdf"), pages, len(pages)))
+    assert st.stats.get('dropped_running') == 6
+    assert " ".join(b.text for b in st.blocks).count(header) == 6

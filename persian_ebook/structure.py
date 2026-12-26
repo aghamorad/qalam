@@ -242,6 +242,12 @@ def _head_key(text: str) -> str:
     return " ".join(t.split())
 
 
+def _can_have_header(lines: list[Line]) -> bool:
+    # Do not discard the only meaningful line on a leaf as page furniture.
+    meaningful = (ln for ln in lines if ln.stripped and not FOLIO.fullmatch(ln.stripped))
+    return next(meaningful, None) is not None and next(meaningful, None) is not None
+
+
 def _running_heads(doc: Document) -> tuple[set[str], dict[int, str], str]:
     """Find the running heads, and the chapters they name.
 
@@ -260,7 +266,12 @@ def _running_heads(doc: Document) -> tuple[set[str], dict[int, str], str]:
     # Candidates: short lines in the head/foot band of their page.
     per_page: dict[int, list[tuple[str, str]]] = defaultdict(list)
     hits: dict[str, set[int]] = defaultdict(set)
+    # A running head needs a body to run above. One-line plates or repeated
+    # index cards may resemble numbered headers but that line is the content.
+    has_body = {p.number for p in doc.pages if _can_have_header(p.lines)}
     for line in doc.lines:
+        if line.page not in has_body:
+            continue
         t = line.text.strip()
         if not t or len(t) > 90 or not line.page_height:
             continue
@@ -627,11 +638,14 @@ def build(doc: Document, keep_notes: bool = True) -> Structure:
             stats["h1"] += 1
             stats["chapters"] += 1
 
+        can_have_header = _can_have_header(page_lines)
         for idx, line in enumerate(page_lines):
             text = line.text.strip()
             if not text:
                 continue
-            if _head_key(text) in running:
+            y = line.bbox[1] / page.height if page.height else 0.5
+            if (can_have_header and (y <= _HEAD_TOP or y >= _HEAD_BOTTOM)
+                    and _head_key(text) in running):
                 stats["dropped_running"] += 1
                 continue
             if FOLIO.match(text) and page.height and (
