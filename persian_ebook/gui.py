@@ -16,7 +16,7 @@ import time
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QPainter, QPalette,
     QPen, QPixmap,
@@ -25,9 +25,10 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
     QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QRadioButton, QSizePolicy, QSplashScreen, QSpinBox, QVBoxLayout, QWidget,
+    QRadioButton, QSizePolicy, QSplashScreen, QStyle, QStyleOptionComboBox, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from . import updates
 from . import (
     APP_DISPLAY_NAME, APP_DISPLAY_NAME_FA, APP_NAME, __version__,
     ketab_engine, paths,
@@ -35,8 +36,7 @@ from . import (
 from .convert import SUPPORTED_INPUT_SUFFIXES, convert
 from .fonts import BUNDLED_DIR, PERSIAN_PROBE, FontChoice, discover
 from .updates import (
-    ReleaseInfo, UpdateError, can_self_replace, fetch_latest_release,
-    install_update, is_newer,
+    ReleaseInfo, UpdateError, fetch_latest_release, is_newer,
 )
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -82,9 +82,9 @@ STRINGS = {
         "para_indent": "First-line indent",
         "para_space": "Space between paragraphs",
         "title_l": "Title",
-        "title_ph": "Optional — leave blank to read from file",
+        "title_ph": "From file if blank",
         "author_l": "Author",
-        "author_ph": "Optional — leave blank to read from file",
+        "author_ph": "From file if blank",
         "pages_l": "Pages",
         "pages_all": "All pages",
         "font_l": "Font",
@@ -105,16 +105,23 @@ STRINGS = {
         "all_ok": "Finished converting {n} file(s)",
         "all_part": "{ok} converted, {failed} failed",
         "close_q": "Conversion running",
-        "close_body": "A conversion is still running. Close Qalam anyway?",
+        "close_body": "Finish the current file, skip any remaining files, then close Qalam?",
+        "stop": "Stop batch",
+        "stop_hint": "Finish the current file and skip the remaining files.",
+        "stopping": "Finishing file…",
+        "converting": "Converting…",
+        "stopped": "{ok} converted, {failed} failed, {left} not started.",
+        "batch_meta": "Title and author overrides apply to a single file only.",
+        "queue_name": "Files to convert",
+        "busy_dl": "Finish downloading before closing this window.",
+        "retry_check": "Check for Updates",
+        "unreachable": "Running v{mine}. Could not verify the latest release.",
         "upd_banner": "A newer Qalam (v{v}) is ready.",
-        "upd_install": "Update & Install",
+        "upd_install": "View official release",
         "upd_later": "Later",
-        "upd_working": "Downloading & verifying v{v}…",
-        "upd_done": "Updated to v{v}. Restarting…",
-        "upd_fail": "Update failed: {msg}",
+        "upd_page_error": "Could not open the official release page.",
         "upd_current": "You are running v{mine}, the latest release.",
         "upd_unknown": "Running v{mine}. Update check has not completed yet.",
-        "upd_source": "Running from source — update with git pull to stay current.",
         "about_body": (
             f"<b>{APP_DISPLAY_NAME} v{{v}}</b><br><br>"
             "Reads Persian PDFs and scanned images right-to-left using Apple PDFKit "
@@ -127,6 +134,9 @@ STRINGS = {
             + MORE_APPS_HTML
         ),
         "dlg_title": "Storage, OCR Models & Logs",
+        "dlg_problem": "Storage unavailable: {message}",
+        "dlg_action_failed": "Could not complete the action: {message}",
+        "dlg_empty_log": "No log entries yet.",
         "dlg_data": "Data folder: {path}\nTotal size: {total}  (models {models} · logs {logs} · cache {cache})",
         "dlg_dl": "Download OCR Models",
         "dlg_open": "Open Folder",
@@ -170,9 +180,9 @@ STRINGS = {
         "para_indent": "تورفتگی سطر اول",
         "para_space": "فاصله بین پاراگراف‌ها",
         "title_l": "عنوان",
-        "title_ph": "اختیاری — خالی بگذارید تا از فایل خوانده شود",
+        "title_ph": "اگر خالی بماند، از فایل",
         "author_l": "نویسنده",
-        "author_ph": "اختیاری — خالی بگذارید تا از فایل خوانده شود",
+        "author_ph": "اگر خالی بماند، از فایل",
         "pages_l": "صفحه‌ها",
         "pages_all": "همهٔ صفحه‌ها",
         "font_l": "قلم",
@@ -193,16 +203,23 @@ STRINGS = {
         "all_ok": "{n} فایل با موفقیت تبدیل شد",
         "all_part": "{ok} تبدیل شد، {failed} ناموفق",
         "close_q": "تبدیل در جریان است",
-        "close_body": "یک تبدیل هنوز تمام نشده. پنجره بسته شود؟",
+        "close_body": "تبدیل فایل فعلی تمام شود و قلم بدون تبدیل بقیهٔ فایل‌ها بسته شود؟",
+        "stop": "توقف صف",
+        "stop_hint": "تبدیل فایل فعلی تمام می‌شود؛ بقیهٔ فایل‌ها تبدیل نمی‌شوند.",
+        "stopping": "در حال تکمیل فایل…",
+        "converting": "در حال تبدیل…",
+        "stopped": "{ok} فایل تبدیل شد؛ {failed} خطا داشت و {left} فایل شروع نشد.",
+        "batch_meta": "عنوان و نام نویسنده را فقط برای یک فایل می‌توان تعیین کرد.",
+        "queue_name": "فایل‌های در صف تبدیل",
+        "busy_dl": "پس از پایان دانلود می‌توانید این پنجره را ببندید.",
+        "retry_check": "بررسی نسخهٔ تازه",
+        "unreachable": "نسخهٔ شما: {mine}. بررسی تازه‌ترین نسخه ممکن نشد.",
         "upd_banner": "نسخهٔ تازهٔ قلم (v{v}) آماده است.",
-        "upd_install": "به‌روزرسانی و نصب",
+        "upd_install": "مشاهدهٔ نسخهٔ رسمی",
         "upd_later": "بعداً",
-        "upd_working": "در حال دریافت و بررسی امنیتی v{v}…",
-        "upd_done": "نسخهٔ v{v} نصب شد. در حال راه‌اندازی دوباره…",
-        "upd_fail": "به‌روزرسانی انجام نشد: {msg}",
+        "upd_page_error": "صفحهٔ رسمی نسخه باز نشد.",
         "upd_current": "نسخهٔ شما (v{mine}) تازه‌ترین نسخه است.",
         "upd_unknown": "نسخهٔ v{mine} — وضعیت به‌روزرسانی هنوز بررسی نشده.",
-        "upd_source": "اجرا از سورس — برای به‌روزرسانی از git pull استفاده کنید.",
         "about_body": (
             f"<b>{APP_DISPLAY_NAME_FA} — نسخهٔ {{v}}</b><br><br>"
             "فایل‌های پی‌دی‌اف و تصویر اسکن‌شدهٔ فارسی را با چیدمان واقعی راست‌به‌چپ می‌خواند: "
@@ -214,6 +231,9 @@ STRINGS = {
             + MORE_APPS_HTML
         ),
         "dlg_title": "فضا، مدل‌های OCR و گزارش‌ها",
+        "dlg_problem": "دسترسی به فضای ذخیره‌سازی ممکن نیست: {message}",
+        "dlg_action_failed": "این کار انجام نشد: {message}",
+        "dlg_empty_log": "هنوز گزارشی ثبت نشده است.",
         "dlg_data": "پوشهٔ داده‌ها: {path}\nحجم کل: {total}  (مدل‌ها {models} · گزارش {logs} · کش {cache})",
         "dlg_dl": "دانلود مدل‌های OCR",
         "dlg_open": "باز کردن پوشه",
@@ -281,6 +301,7 @@ QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {{
 }}
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus {{ border-color: {accent}; }}
 QComboBox::drop-down {{ border: none; width: 26px; background: transparent; }}
+QComboBox::down-arrow {{ width: 0px; height: 0px; }}
 QComboBox QAbstractItemView {{
     background: {card}; border: 1px solid {border};
     selection-background-color: {accent}; selection-color: {accent_text};
@@ -290,6 +311,7 @@ QPushButton {{
     padding: 7px 14px; font-size: 13px; min-height: 22px;
 }}
 QPushButton:hover {{ background: {hover}; }}
+QPushButton:focus, QListWidget:focus {{ border: 2px solid {accent}; }}
 QPushButton:disabled {{ color: {muted}; border-color: {border}; }}
 QPushButton#primary {{
     background: {accent}; border-color: {accent}; color: {accent_text};
@@ -308,10 +330,26 @@ QProgressBar::chunk {{ background: {accent}; border-radius: 4px; }}
 """
 
 
+class ChoiceBox(QComboBox):
+    """Keep the arrow visible under QSS, on the trailing edge in both scripts."""
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        area = self.style().subControlRect(QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxArrow, self)
+        center = QPointF(area.center())
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(self.palette().color(QPalette.Text), 1.4, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(center + QPointF(-3, -1), center + QPointF(0, 2))
+        painter.drawLine(center + QPointF(0, 2), center + QPointF(3, -1))
+
+
 class DropList(QListWidget):
     """File list accepting PDFs and scanned page images."""
 
     changed = Signal()
+    remove_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -327,22 +365,39 @@ class DropList(QListWidget):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
 
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Delete, Qt.Key_Backspace) and not event.modifiers():
+            self.remove_requested.emit()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
     def dropEvent(self, event):
+        if not self.acceptDrops():
+            event.ignore()
+            return
         added = self.add_paths(
             Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()
         )
-        event.acceptProposedAction()
         if added:
-            self.changed.emit()
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def add_paths(self, items) -> int:
-        have = {self.item(i).text() for i in range(self.count())}
+        if not self.acceptDrops():
+            return 0
+        have = set(self.paths())
         added = 0
         for p in items:
-            if p.suffix.lower() not in SUPPORTED_INPUT_SUFFIXES or str(p) in have:
+            p = Path(p)
+            if p.suffix.lower() not in SUPPORTED_INPUT_SUFFIXES or p in have or not p.is_file():
                 continue
             self.addItem(str(p))
+            have.add(p)
             added += 1
+        if added:
+            self.changed.emit()
         return added
 
     def paths(self) -> list[Path]:
@@ -371,28 +426,8 @@ class ReleaseCheck(QThread):
     timeout = 5
 
     def run(self):
-        info = fetch_latest_release(self.timeout)
-        if info and is_newer(info.version, __version__):
-            self.answer.emit(info)
-        else:
-            self.answer.emit(None)
-
-
-class UpdateInstaller(QThread):
-    progress = Signal(float, str)
-    done = Signal(str)
-    failed = Signal(str)
-
-    def __init__(self, release: ReleaseInfo, parent=None):
-        super().__init__(parent)
-        self.release = release
-
-    def run(self):
-        try:
-            ver = install_update(self.release, progress=self.progress.emit)
-            self.done.emit(ver)
-        except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
+        # None means unknown/offline, never "this is the latest".
+        self.answer.emit(fetch_latest_release(self.timeout))
 
 
 class ModelDownloader(QThread):
@@ -422,6 +457,10 @@ class Converter(QThread):
     def run(self):
         ok = failed = 0
         for path in self.jobs:
+            # Never interrupt writing the current artifact. A stop request only
+            # skips files that have not yet started.
+            if self.isInterruptionRequested():
+                break
             try:
                 result = convert(
                     path,
@@ -461,10 +500,12 @@ class StorageDialog(QDialog):
 
         self.summary = QLabel()
         self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.PlainText)
         col.addWidget(self.summary)
 
         self.legacy = QLabel()
         self.legacy.setObjectName("hint")
+        self.legacy.setTextFormat(Qt.PlainText)
         col.addWidget(self.legacy)
 
         self.models_box = QPlainTextEdit()
@@ -479,7 +520,7 @@ class StorageDialog(QDialog):
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setPlaceholderText("(log is empty)")
+        self.log_view.setPlaceholderText(parent.t("dlg_empty_log"))
         col.addWidget(self.log_view, 1)
 
         row1 = QHBoxLayout()
@@ -513,8 +554,20 @@ class StorageDialog(QDialog):
         self.refresh()
 
     def refresh(self):
-        rep = paths.storage_report()
-        st = ketab_engine.models_status()
+        try:
+            rep = paths.storage_report()
+            st = ketab_engine.models_status()
+            log = paths.tail_log(60)
+        except (OSError, ValueError) as error:
+            self.summary.setText(self.owner.t("dlg_problem", message=str(error)))
+            self.legacy.clear()
+            self.models_box.clear()
+            self.log_view.clear()
+            for button in (self.open_btn, self.dl_btn, self.clear_models_btn, self.uninstall_btn):
+                button.setEnabled(False)
+            self.close_btn.setEnabled(self.downloader is None)
+            return
+        self.open_btn.setEnabled(True)
         self.summary.setText(self.owner.t(
             "dlg_data",
             path=rep["data_dir"],
@@ -533,48 +586,97 @@ class StorageDialog(QDialog):
             lines.append(f"[{state}]  {item['human']:>8s}  {item['label']} ({item['file']})")
         self.models_box.setPlainText("\n".join(lines))
         self.dl_btn.setEnabled(not st["ready"] and self.downloader is None)
-        self.clear_models_btn.setEnabled(st["installed_count"] > 0 and self.downloader is None)
-        self.log_view.setPlainText(paths.tail_log(60))
+        self.clear_models_btn.setEnabled(bool(st["installed_count"] or rep["models_bytes"])
+                                         and self.downloader is None)
+        self.uninstall_btn.setEnabled(self.downloader is None)
+        self.close_btn.setEnabled(self.downloader is None)
+        self.log_view.setPlainText(log)
 
     def download_models(self):
         if self.downloader is not None:
             return
         self.bar.setVisible(True)
         self.bar.setValue(0)
-        self.dl_btn.setEnabled(False)
         self.downloader = ModelDownloader(self)
-        self.downloader.progress.connect(lambda f, m: (self.bar.setValue(int(f * 1000)), self.legacy.setText(m)))
+        for button in (self.dl_btn, self.clear_models_btn, self.uninstall_btn, self.close_btn):
+            button.setEnabled(False)
+        self.downloader.progress.connect(self._dl_progress)
         self.downloader.done.connect(self._dl_done)
         self.downloader.failed.connect(self._dl_failed)
+        self.downloader.finished.connect(self._dl_finished)
         self.downloader.start()
 
+    def _dl_progress(self, fraction: float, message: str):
+        self.bar.setValue(int(fraction * 1000))
+        self.legacy.setText(message)
+
     def _dl_done(self, _dest: str):
-        self.downloader = None
         self.bar.setValue(1000)
-        self.refresh()
 
     def _dl_failed(self, msg: str):
-        self.downloader = None
         QMessageBox.warning(self, self.owner.t("dlg_title"), msg)
+
+    def _dl_finished(self):
+        worker, self.downloader = self.downloader, None
+        if worker is not None:
+            worker.deleteLater()
+        self.bar.hide()
         self.refresh()
 
+    def done(self, result):
+        # Escape calls reject()/done(), not the native close event.
+        if self.downloader is not None:
+            self.legacy.setText(self.owner.t("busy_dl"))
+            return
+        super().done(result)
+
+    def closeEvent(self, event):
+        if self.downloader is not None:
+            self.legacy.setText(self.owner.t("busy_dl"))
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def open_folder(self):
-        d = paths.app_data_dir()
-        d.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["open", str(d)], check=False)
+        try:
+            d = paths.app_data_dir()
+            paths.assert_owned_path(d)
+            d.mkdir(parents=True, exist_ok=True)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(d))):
+                raise OSError(self.owner.t("dlg_open"))
+        except (OSError, ValueError) as error:
+            self._action_failed(error)
+
+    def _action_failed(self, error):
+        self.refresh()
+        self.legacy.setText(self.owner.t("dlg_action_failed", message=str(error)))
 
     def clear_models(self):
-        ans = QMessageBox.question(self, self.owner.t("dlg_clear_models"), self.owner.t("dlg_confirm_models"))
+        if self.downloader is not None:
+            return
+        ans = QMessageBox.question(self, self.owner.t("dlg_clear_models"), self.owner.t("dlg_confirm_models"),
+                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ans != QMessageBox.Yes:
             return
-        paths.clear_model_cache()
+        try:
+            paths.clear_model_cache()
+        except (OSError, ValueError) as error:
+            self._action_failed(error)
+            return
         self.refresh()
 
     def uninstall_data(self):
-        ans = QMessageBox.question(self, self.owner.t("dlg_uninstall"), self.owner.t("dlg_confirm_data"))
+        if self.downloader is not None:
+            return
+        ans = QMessageBox.question(self, self.owner.t("dlg_uninstall"), self.owner.t("dlg_confirm_data"),
+                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ans != QMessageBox.Yes:
             return
-        moved = paths.clear_app_data(include_legacy=True, include_app=False, dry_run=False)
+        try:
+            moved = paths.clear_app_data(include_legacy=True, include_app=False, dry_run=False)
+        except (OSError, ValueError) as error:
+            self._action_failed(error)
+            return
         msg = self.owner.t("dlg_removed", n=len(moved)) if moved else self.owner.t("dlg_empty")
         QMessageBox.information(self, self.owner.t("dlg_uninstall"), msg)
         self.refresh()
@@ -585,11 +687,15 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = settings or paths.JsonSettings()
         self.lang = self.settings.value("language", "en")
-        if self.lang not in STRINGS:
+        if not isinstance(self.lang, str) or self.lang not in STRINGS:
             self.lang = "en"
         self.thread: Converter | None = None
         self.check: ReleaseCheck | None = None
-        self.updater: UpdateInstaller | None = None
+        self._close_when_idle = False
+        self._stop_requested = False
+        self.storage_dialog = None
+        self._attempted_check = False
+        self._first_error = ""
         self.pending_release: ReleaseInfo | None = None
         self.outdated = ""
         self.checked = False
@@ -670,7 +776,10 @@ class MainWindow(QMainWindow):
     def _drop_card(self) -> QFrame:
         self.list = DropList()
         self.list.changed.connect(self._refresh)
+        self.list.itemSelectionChanged.connect(self._refresh)
+        self.list.remove_requested.connect(self.remove_selected)
         card = DropZone(self.list)
+        self.drop_zone = card
         col = QVBoxLayout(card)
         col.setContentsMargins(14, 14, 14, 14)
         col.setSpacing(8)
@@ -697,6 +806,7 @@ class MainWindow(QMainWindow):
     def _settings_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("card")
+        self.options_card = card
         col = QVBoxLayout(card)
         col.setContentsMargins(16, 14, 16, 14)
         col.setSpacing(10)
@@ -712,6 +822,8 @@ class MainWindow(QMainWindow):
         saved_fmts = self.settings.value("output_formats", ["epub", "docx", "md"])
         if isinstance(saved_fmts, str):
             saved_fmts = [saved_fmts]
+        if not isinstance(saved_fmts, list) or not all(isinstance(key, str) for key in saved_fmts):
+            saved_fmts = ["epub", "docx", "md"]
         saved_set = set(saved_fmts)
         self.fmt_checks: dict[str, QCheckBox] = {}
         fmt_grid = QGridLayout()
@@ -734,9 +846,10 @@ class MainWindow(QMainWindow):
         col.addLayout(fmt_wrap)
 
         # OCR engine selector + Paragraph style selector side-by-side
-        eng_para_row = QHBoxLayout()
-        eng_para_row.setSpacing(12)
-        self.engine_combo = QComboBox()
+        self.mode_grid = QGridLayout()
+        self.mode_grid.setHorizontalSpacing(12)
+        self.mode_grid.setVerticalSpacing(8)
+        self.engine_combo = ChoiceBox()
         self.engine_combo.addItem("", "auto")
         self.engine_combo.addItem("", "ketab")
         self.engine_combo.addItem("", "none")
@@ -748,7 +861,7 @@ class MainWindow(QMainWindow):
         self.engine_lbl = QLabel()
         self.engine_lbl.setMinimumWidth(92)
         self.engine_lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
-        self.para_combo = QComboBox()
+        self.para_combo = ChoiceBox()
         self.para_combo.addItem("", "auto")
         self.para_combo.addItem("", "indent")
         self.para_combo.addItem("", "space")
@@ -758,11 +871,8 @@ class MainWindow(QMainWindow):
             lambda: self.settings.setValue("paragraph_style", self.para_combo.currentData())
         )
         self.para_lbl = QLabel()
-        eng_para_row.addWidget(self.engine_lbl)
-        eng_para_row.addWidget(self.engine_combo, 2)
-        eng_para_row.addWidget(self.para_lbl)
-        eng_para_row.addWidget(self.para_combo, 1)
-        col.addLayout(eng_para_row)
+        self._compact = None
+        col.addLayout(self.mode_grid)
 
         # Title + Author side-by-side
         meta_row = QHBoxLayout()
@@ -778,10 +888,11 @@ class MainWindow(QMainWindow):
         col.addLayout(meta_row)
 
         # Font + Pages + Notes
-        opt_row = QHBoxLayout()
-        opt_row.setSpacing(12)
+        self.opt_grid = QGridLayout()
+        self.opt_grid.setHorizontalSpacing(12)
+        self.opt_grid.setVerticalSpacing(8)
         self.font_lbl = QLabel()
-        self.font_combo = QComboBox()
+        self.font_combo = ChoiceBox()
         self.font_combo.setMinimumWidth(200)
         self.font_combo.currentIndexChanged.connect(self._font_changed)
         self.pages_lbl = QLabel()
@@ -791,17 +902,48 @@ class MainWindow(QMainWindow):
         self.pages.setMinimumWidth(110)
         self.notes = QCheckBox()
         self.notes.setChecked(True)
-        opt_row.addWidget(self.font_lbl)
-        opt_row.addWidget(self.font_combo, 1)
-        opt_row.addWidget(self.pages_lbl)
-        opt_row.addWidget(self.pages)
-        opt_row.addWidget(self.notes)
-        col.addLayout(opt_row)
+        col.addLayout(self.opt_grid)
+        self._fit_modes(self.width())
 
+        for label, field in ((self.title_lbl, self.title_edit), (self.author_lbl, self.author_edit),
+                             (self.engine_lbl, self.engine_combo), (self.para_lbl, self.para_combo),
+                             (self.font_lbl, self.font_combo), (self.pages_lbl, self.pages)):
+            label.setBuddy(field)
         self.font_note = QLabel()
+        self.font_note.setWordWrap(True)
         self.font_note.setObjectName("hint")
         col.addWidget(self.font_note)
         return card
+
+    def _fit_modes(self, width):
+        # At minimum width, give long translated reading modes a whole row.
+        compact = width < 840
+        if compact == self._compact:
+            return
+        self._compact = compact
+        fields = (self.engine_lbl, self.engine_combo, self.para_lbl, self.para_combo)
+        for i, widget in enumerate(fields):
+            self.mode_grid.removeWidget(widget)
+            row, col = divmod(i, 2) if compact else (0, i)
+            self.mode_grid.addWidget(widget, row, col)
+        self.mode_grid.setColumnStretch(1, 2)
+        self.mode_grid.setColumnStretch(3, 0 if compact else 1)
+        options = (self.font_lbl, self.font_combo, self.pages_lbl, self.pages, self.notes)
+        for i, widget in enumerate(options):
+            self.opt_grid.removeWidget(widget)
+            if compact:
+                row, col, span = ((0, 0, 1), (0, 1, 3), (1, 0, 1), (1, 1, 1), (1, 2, 2))[i]
+                self.opt_grid.addWidget(widget, row, col, 1, span)
+            else:
+                self.opt_grid.addWidget(widget, 0, i)
+        self.opt_grid.setColumnStretch(1, 1)
+        self.opt_grid.setColumnStretch(2, 1 if compact else 0)
+
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_compact"):
+            self._fit_modes(event.size().width())
 
     @staticmethod
     def _field(label: QLabel, widget: QWidget) -> QHBoxLayout:
@@ -840,7 +982,7 @@ class MainWindow(QMainWindow):
         self.go = QPushButton()
         self.go.setObjectName("primary")
         self.go.setDefault(True)
-        self.go.clicked.connect(self.start)
+        self.go.clicked.connect(self._start_or_stop)
         self.reveal_btn = QPushButton()
         self.reveal_btn.setEnabled(False)
         self.reveal_btn.clicked.connect(self.reveal_output)
@@ -862,6 +1004,7 @@ class MainWindow(QMainWindow):
         self.status = QLabel()
         self.status.setObjectName("status")
         self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
         self.credit = QLabel()
         self.credit.setObjectName("credit")
         self.credit_mark = QLabel()
@@ -934,6 +1077,7 @@ class MainWindow(QMainWindow):
         self.add_btn.setText(self.t("add"))
         self.remove_btn.setText(self.t("remove"))
         self.clear_btn.setText(self.t("clear"))
+        self.list.setAccessibleName(self.t("queue_name"))
         self.settings_title.setText(self.t("settings"))
         self.formats_lbl.setText(self.t("formats_l"))
         for key, cb in self.fmt_checks.items():
@@ -967,7 +1111,8 @@ class MainWindow(QMainWindow):
         self._paint_version()
         if not self.status.text() or self._is_default_status():
             self.status.setText(self.t("ready"))
-        self._font_changed()
+        if self.font_combo.count():
+            self._font_changed()
         self._refresh()
 
     def _is_default_status(self) -> bool:
@@ -988,16 +1133,24 @@ class MainWindow(QMainWindow):
             return
         self.check = ReleaseCheck(self)
         self.check.answer.connect(self._on_release_answer)
+        self.check.finished.connect(self._check_finished)
         self.check.start()
 
+    def _check_finished(self):
+        check, self.check = self.check, None
+        if check is not None:
+            check.deleteLater()
+        self._maybe_close()
+
     def _on_release_answer(self, info: ReleaseInfo | None):
-        self.checked = True
-        self.pending_release = info
-        self.outdated = info.version if info else ""
+        self._attempted_check = True
+        self.checked = info is not None
+        self.pending_release = info if info and is_newer(info.version, __version__) else None
+        self.outdated = self.pending_release.version if self.pending_release else ""
         self._paint_version()
-        if info:
-            self.banner_lbl.setText(self.t("upd_banner", v=info.version))
-            self.banner.setVisible(True)
+        if self.pending_release:
+            self.banner_lbl.setText(self.t("upd_banner", v=self.outdated))
+        self.banner.setVisible(self.pending_release is not None)
 
     def _paint_version(self):
         self.version.setText(f"v{self.outdated} new" if self.outdated else f"v{__version__}")
@@ -1006,32 +1159,15 @@ class MainWindow(QMainWindow):
         self.version.style().polish(self.version)
 
     def start_update(self):
-        if not self.pending_release or self.updater is not None:
+        if self.pending_release is None:
             return
-        if not can_self_replace():
-            QMessageBox.information(self, self.t("about"), self.t("upd_source"))
-            return
-        self.banner_install.setEnabled(False)
-        self.bar.setVisible(True)
-        self.bar.setValue(0)
-        self.status.setText(self.t("upd_working", v=self.pending_release.version))
-        self.updater = UpdateInstaller(self.pending_release, self)
-        self.updater.progress.connect(lambda f, m: (self.bar.setValue(int(f * 1000)), self.status.setText(m)))
-        self.updater.done.connect(self._on_update_done)
-        self.updater.failed.connect(self._on_update_failed)
-        self.updater.start()
-
-    def _on_update_done(self, version: str):
-        self.updater = None
-        self.status.setText(self.t("upd_done", v=version))
-        QTimer.singleShot(300, QApplication.instance().quit)
-
-    def _on_update_failed(self, msg: str):
-        self.updater = None
-        self.banner_install.setEnabled(True)
-        self.bar.setVisible(False)
-        self.status.setText(self.t("upd_fail", msg=msg))
-        QMessageBox.warning(self, self.t("about"), self.t("upd_fail", msg=msg))
+        try:
+            url = updates.release_page(self.pending_release)
+            if QDesktopServices.openUrl(QUrl(url)):
+                return
+        except UpdateError:
+            pass
+        self.status.setText(self.t("upd_page_error"))
 
     # --- fonts -----------------------------------------------------------
 
@@ -1064,19 +1200,24 @@ class MainWindow(QMainWindow):
     # --- file list -------------------------------------------------------
 
     def browse(self):
+        if self.thread is not None:
+            return
         start = self.settings.value("last_dir", str(Path.home()))
         names, _ = QFileDialog.getOpenFileNames(self, self.t("add"), start, INPUT_FILTER)
         if names:
             self.settings.setValue("last_dir", str(Path(names[0]).parent))
-            if self.list.add_paths(Path(n) for n in names):
-                self._refresh()
+            self.list.add_paths(Path(n) for n in names)
 
     def remove_selected(self):
+        if self.thread is not None:
+            return
         for item in self.list.selectedItems():
             self.list.takeItem(self.list.row(item))
         self._refresh()
 
     def clear_list(self):
+        if self.thread is not None:
+            return
         self.list.clear()
         self._refresh()
 
@@ -1087,17 +1228,47 @@ class MainWindow(QMainWindow):
         self.drop_hint.setText(f"{self.t('drop')}\n{self.t('drop_sub')}")
         self.drop_hint.setVisible(count == 0)
         self.list.setVisible(count > 0)
-        self.go.setEnabled(not busy and count > 0 and has_fmt)
-        self.go.setText(self.t("convert") if count < 2 else self.t("convert_n", n=count))
+        self.go.setEnabled((not busy and count > 0 and has_fmt)
+                           or (busy and not self._stop_requested and self.total > 1))
+        if busy:
+            self.go.setText(self.t("stopping" if self._stop_requested else
+                                   "converting" if self.total == 1 else "stop"))
+            self.go.setToolTip(self.t("stop_hint") if self.total > 1 else "")
+        else:
+            self.go.setText(self.t("convert") if count < 2 else self.t("convert_n", n=count))
+            self.go.setToolTip("")
         self.add_btn.setEnabled(not busy)
-        self.remove_btn.setEnabled(not busy and count > 0)
+        self.remove_btn.setEnabled(not busy and bool(self.list.selectedItems()))
         self.clear_btn.setEnabled(not busy and count > 0)
-        if not has_fmt and not busy:
+        self.list.setAcceptDrops(not busy)
+        self.drop_zone.setAcceptDrops(not busy)
+        self.options_card.setEnabled(not busy)
+        self.storage_btn.setEnabled(not busy)
+        for field in (self.title_edit, self.author_edit):
+            field.setEnabled(count <= 1)
+            field.setToolTip(self.t("batch_meta") if count > 1 else "")
+        if not busy and not has_fmt:
             self.status.setText(self.t("fmt_none"))
+        elif not busy and any(self.status.text() == strings["fmt_none"] for strings in STRINGS.values()):
+            self.status.setText(self.t("ready"))
 
     # --- conversion ------------------------------------------------------
 
+    def _start_or_stop(self):
+        if self.thread is None:
+            self.start()
+        else:
+            self._stop_after_file()
+
+    def _stop_after_file(self):
+        if self.thread is not None and not self._stop_requested:
+            self._stop_requested = True
+            self.thread.requestInterruption()
+            self._refresh()
+
     def start(self):
+        if self.thread is not None or self._close_when_idle:
+            return
         jobs = self.list.paths()
         fmts = self.selected_formats()
         if not jobs or not fmts:
@@ -1114,6 +1285,9 @@ class MainWindow(QMainWindow):
             "paragraph_style": self.para_combo.currentData() or "auto",
         }
         self.last_output = None
+        self.reveal_btn.setEnabled(False)
+        self._first_error = ""
+        self._stop_requested = False
         self._done_count = 0
         self.total = len(jobs)
         self.thread = Converter(jobs, settings)
@@ -1125,6 +1299,7 @@ class MainWindow(QMainWindow):
         self.bar.setValue(0)
         self.bar.setVisible(True)
         self.status.setStyleSheet("")
+        self.status.setAccessibleDescription("")
         self.status.setText(self.t("working", n=self.total))
         self._refresh()
         self.thread.start()
@@ -1150,37 +1325,51 @@ class MainWindow(QMainWindow):
 
     def _on_fail(self, name: str, message: str):
         self._done_count += 1
-        self.status.setText(self.t("failed_item", name=name, message=message))
+        failure = self.t("failed_item", name=name, message=message)
+        if not self._first_error:
+            self._first_error = failure
+        self.status.setText(failure)
 
     def _on_all_done(self, ok: int, failed: int):
         self._done_count = 0
-        self.bar.setValue(1000)
-        self.status.setText(
-            self.t("all_ok", n=ok) if not failed else self.t("all_part", ok=ok, failed=failed)
-        )
+        left = max(0, self.total - ok - failed)
+        self.bar.setValue(int(1000 * (ok + failed) / max(1, self.total)))
+        summary = (self.t("stopped", ok=ok, failed=failed, left=left) if left else
+                   self.t("all_part", ok=ok, failed=failed) if failed else self.t("all_ok", n=ok))
+        if self._first_error:
+            detail = " ".join(self._first_error.split())
+            summary += "\n" + (detail if len(detail) <= 240 else detail[:239] + "…")
+        self.status.setText(summary)
+        self.status.setAccessibleDescription(self._first_error)
         if failed:
             self.status.setStyleSheet(
                 f"color: {THEMES['dark' if self._dark() else 'light']['bad']};"
             )
 
     def _on_thread_finished(self):
-        QTimer.singleShot(0, self._release_thread)
-
-    def _release_thread(self):
-        self.thread = None
+        worker, self.thread = self.thread, None
+        if worker is not None:
+            worker.deleteLater()
         self._refresh()
+        self._maybe_close()
 
     # --- dialogs ---------------------------------------------------------
 
     def show_storage(self):
-        StorageDialog(self).exec()
+        if self.thread is None and self.storage_dialog is None:
+            dlg = self.storage_dialog = StorageDialog(self)
+            try:
+                dlg.exec()
+            finally:
+                self.storage_dialog = None
+                dlg.deleteLater()
 
     def _version_note(self) -> str:
         if self.outdated:
             return self.t("upd_banner", v=self.outdated)
         if self.checked:
             return self.t("upd_current", mine=__version__)
-        return self.t("upd_unknown", mine=__version__)
+        return self.t("unreachable" if self._attempted_check else "upd_unknown", mine=__version__)
 
     def show_about(self):
         box = QMessageBox(self)
@@ -1190,29 +1379,45 @@ class MainWindow(QMainWindow):
         box.setInformativeText(self._version_note())
         box.setIconPixmap(icon_pixmap(88))
         box.addButton(QMessageBox.Close)
-        upd_btn = None
-        if self.pending_release:
-            upd_btn = box.addButton(self.t("upd_install"), QMessageBox.ActionRole)
+        view = self.pending_release is not None
+        action = box.addButton(self.t("upd_install" if view else "retry_check"), QMessageBox.ActionRole)
+        action.setEnabled(view or self.check is None)
         box.exec()
-        if upd_btn is not None and box.clickedButton() is upd_btn:
-            self.start_update()
+        if box.clickedButton() is action:
+            if view:
+                self.start_update()
+            else:
+                self.check_for_updates()
 
     def reveal_output(self):
         if self.last_output:
             subprocess.run(["open", "-R", str(self.last_output)], check=False)
 
+    def _maybe_close(self):
+        if self._close_when_idle and self.thread is None and self.check is None:
+            QTimer.singleShot(0, self.close)
+
     def closeEvent(self, event):
-        if self.thread is not None and self.thread.isRunning():
-            ans = QMessageBox.question(self, self.t("close_q"), self.t("close_body"))
-            if ans != QMessageBox.Yes:
-                event.ignore()
+        if self.storage_dialog is not None and self.storage_dialog.downloader is not None:
+            event.ignore()
+            self.storage_dialog.legacy.setText(self.t("busy_dl"))
+            return
+        if self.thread is not None or self.check is not None:
+            event.ignore()
+            if self._close_when_idle:
                 return
-            self.thread.wait(2000)
-        if self.check is not None and self.check.isRunning():
-            self.check.wait((ReleaseCheck.timeout + 1) * 1000)
-        if self.updater is not None and self.updater.isRunning():
-            self.updater.wait(2000)
-        event.accept()
+            if self.thread is not None:
+                ans = QMessageBox.question(self, self.t("close_q"), self.t("close_body"),
+                                           QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if ans != QMessageBox.Yes:
+                    return
+            self._close_when_idle = True
+            self._stop_after_file()
+            # A thread can finish while the native confirmation runs its own
+            # event loop. Recheck rather than waiting synchronously.
+            self._maybe_close()
+            return
+        super().closeEvent(event)
 
 
 def register_bundled_fonts() -> list[str]:
