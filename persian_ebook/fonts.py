@@ -15,7 +15,7 @@ evidence to make a licensing claim.
 import logging
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 # Codepoint blocks that mean "this font can set Persian".
@@ -146,6 +146,12 @@ def _cmap_stats(path: Path) -> tuple[int, int]:
                         covered.update(cp for cp in target if cp in cmap)
                 except Exception:
                     continue
+                finally:
+                    # cmap subtables retain their owning TTFont: closing the reader
+                    # alone leaves the decoded maps in a Python reference cycle.
+                    # Remove this read-only in-memory table once its score is known.
+                    if f.isLoaded("cmap"):
+                        del f["cmap"]
                 score = (len(probe & covered), len(arabic & covered))
                 if score > best:
                     best = score
@@ -227,19 +233,49 @@ def _rank(family: str) -> int:
     return len(PREFERRED_FAMILIES)
 
 
-def discover() -> list[FontChoice]:
-    """Every Persian-capable family installed here, best candidates first.
+# Both the window and every conversion ask for this list. Keep only the
+# *current* small choices, never a font parser, cmap or historical catalog.
+_catalog = None
 
-    Ranking prefers a design actually made for Persian, then explicit evidence
-    that its license allows redistribution, then how completely the face covers
-    the language.
-    """
+
+def _catalog_revision(paths):
+    try:
+        revision = []
+        for p in paths:
+            st = p.stat()
+            revision.append((p, p.resolve(), st.st_dev, st.st_ino, st.st_mode,
+                             st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        return tuple(revision)
+    except OSError:
+        return None  # A changing/inaccessible directory cannot certify a cache hit.
+
+
+def _copy_choices(choices):
+    return [replace(c, sources=list(c.sources)) for c in choices]
+
+
+def discover() -> list[FontChoice]:
+    """Discover current fonts, preserving ranking, actual license and file identity."""
+    global _catalog
+    paths = _sfnt_paths()
+    key = _catalog_revision(paths)
+    snapshot = _catalog
+    if key is not None and snapshot is not None and key == snapshot[0]:
+        return _copy_choices(snapshot[1])
+    choices = _scan_choices(paths)
+    # Do not publish a transient scan under the identity of a changed font.
+    if key is not None and _catalog_revision(_sfnt_paths()) == key:
+        _catalog = (key, _copy_choices(choices))
+    return choices
+
+
+def _scan_choices(inputs) -> list[FontChoice]:
     # Preserve the existing quiet fontTools scanner policy: old post tables
     # are noisy, but do not invalidate coverage or license checks.
     logging.getLogger("fontTools").setLevel(logging.ERROR)
     cache: dict = {}
     by_family: dict[str, list[Path]] = {}
-    for p in _sfnt_paths():
+    for p in inputs:
         fam = family_name(p)
         # Reject internal fallback families before loading their enormous cmaps.
         if not fam or fam.startswith("."):

@@ -24,6 +24,7 @@ def test_font_resources_closed_even_on_read_or_early_return(tmp_path):
             if key == 'name':
                 return SimpleNamespace(names=[SimpleNamespace(nameID=1,toUnicode=lambda:'Example')])
             raise KeyError(key)
+        def isLoaded(self, key): return False
         def close(self): self.closed = True
     import fontTools.ttLib
     for action, expected in [(fonts._cmap_stats,(4,4)),(fonts.family_name,'Example'),(fonts._license_allows_redistribution,False)]:
