@@ -54,9 +54,10 @@ data directory. Removing data leaves unrelated neighboring files alone.
 
 A new version opens its exact official GitHub release page when you choose it;
 Qalam will not quit, strip macOS quarantine or silently overwrite the installed
-app. A release must have a verified signing team and pass Gatekeeper and notarization
-before this project's private candidate can be staged as a release draft.
-No publisher signing or notarization is implied for older downloads.
+app. Published GitHub archives are MIT-licensed, **ad-hoc signed** Apple Silicon
+(`arm64`) builds — they are **not Developer ID–signed and not Apple-notarized**.
+Do not weaken macOS security or bypass Gatekeeper; inspect the source and build
+locally with `Qalam.spec` if preferred.
 
 ## Development & Verification
 ```bash
