@@ -29,7 +29,7 @@ a = Analysis(
     ["tools/launch_gui.py"],
     pathex=[str(ROOT)],
     binaries=[],
-    datas=[DATA],
+    datas=[DATA, ("LICENSE", "."), ("THIRD_PARTY_LICENSES.md", ".")],
     hiddenimports=[
         "persian_ebook.gui",
         "persian_ebook.convert",

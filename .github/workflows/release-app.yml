@@ -30,8 +30,8 @@ jobs:
 
       - name: Install
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e . pyinstaller pytest python-docx
+          python -m pip install --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --no-deps --no-build-isolation -e .
 
       - name: Cache Ketab OCR models
         uses: actions/cache@v4
